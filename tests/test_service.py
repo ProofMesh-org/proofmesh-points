@@ -13,7 +13,7 @@ def test_telemetry_drops_request_details(capsys):
     emit("points.quote.issued", strategy_id="legacy_v1", quote_count=5, token="secret",
          member_login="member", evidence={"raw": "source"})
     event = json.loads(capsys.readouterr().out)
-    assert set(event) == {"ts", "event", "strategy_id", "quote_count"}
+    assert set(event) == {"ts", "event", "event_id", "strategy_id", "quote_count"}
 
 
 @pytest.mark.asyncio

@@ -80,6 +80,7 @@ def create_app(*, database_url: str | None = None, service_token: str | None = N
 
     api.include_router(quotes.router)
     api.include_router(leaderboard.router)
+    api.include_router(leaderboard.internal_router, dependencies=[Depends(authorize)])
     api.include_router(admin.router, dependencies=[Depends(authorize)])
     api.include_router(claims.router, dependencies=[Depends(authorize)])
     return api

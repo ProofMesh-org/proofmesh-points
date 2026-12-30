@@ -1,10 +1,16 @@
 """Public leaderboard projection and internal quota snapshots."""
 
-from fastapi import APIRouter, Request
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import StringConstraints
 
 from .quotes import PUBLIC_HIGHLIGHTS
 
 router = APIRouter()
+internal_router = APIRouter()
+Login = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512,
+                                         pattern=r"^[^\x00]+$")]
 FORMULA_LABEL = "Dynamic Pool & Incentive Engine (3h Price-Locked, Multi-Pool Managed)"
 
 
@@ -32,7 +38,11 @@ async def leaderboard(request: Request):
                    SELECT user_id,
                           count(*) FILTER (WHERE claim_type='PROOF_SOLVED') AS verified_leaves,
                           count(*) FILTER (WHERE claim_type='DECOMP_ACCEPTED') AS accepted_decompositions
-                   FROM pm_points.credit_ledger GROUP BY user_id
+                   FROM pm_points.credit_ledger c
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM pm_points.credit_ledger r WHERE r.reverses_ledger_id=c.ledger_id
+                   )
+                   GROUP BY user_id
                )
                SELECT b.*, coalesce(o.verified_leaves,0) AS verified_leaves,
                       coalesce(o.accepted_decompositions,0) AS accepted_decompositions
@@ -61,6 +71,10 @@ async def leaderboard(request: Request):
     }
 
 
+def extra_leases(score) -> int:
+    return min(4, max(0, int(score // 100)))
+
+
 @router.get("/v1/members/{user_id}/quota-snapshot")
 async def quota_snapshot(request: Request, user_id: str):
     async with request.app.state.pool.acquire() as conn:
@@ -70,6 +84,36 @@ async def quota_snapshot(request: Request, user_id: str):
             user_id,
         )
         if row:
-            return {**dict(row), "extra_leases": min(4, max(0, int(row["total_score"] // 100)))}
+            return {**dict(row), "extra_leases": extra_leases(row["total_score"])}
         return {"user_id": user_id, "total_score": 0.0, "solve_score": 0.0, "compute_score": 0.0,
                 "extra_leases": 0, "updated_at": await conn.fetchval("SELECT clock_timestamp()")}
+
+
+@internal_router.get("/v1/quota-snapshot")
+async def host_quota_snapshot(
+    request: Request,
+    member_login: Annotated[list[Login] | None, Query(max_length=200)] = None,
+    after: Login | None = None,
+    limit: int = Query(100, ge=1, le=200),
+):
+    """One statement snapshot per page. Host only needs the lease increment."""
+    if member_login and after:
+        raise HTTPException(422, "Choose either a login batch or a page cursor")
+    async with request.app.state.pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT statement_timestamp() AS snapshot_ts, policy_epoch, page.*
+            FROM pm_points.policy_settings LEFT JOIN (
+                SELECT member_login, sum(total_score) AS score
+                FROM pm_points.member_balances
+                WHERE member_login > $1 AND ($2::text[] IS NULL OR member_login=ANY($2))
+                GROUP BY member_login ORDER BY member_login LIMIT $3
+            ) page ON true
+            WHERE singleton ORDER BY member_login
+        """, after or "", member_login, None if member_login else limit + 1)
+    hints = {row["member_login"]: extra_leases(row["score"]) for row in rows if row["member_login"]}
+    names = list(dict.fromkeys(member_login)) if member_login else list(hints)[:limit]
+    return {
+        "snapshot_ts": rows[0]["snapshot_ts"], "policy_epoch": rows[0]["policy_epoch"],
+        "members": [{"member_login": name, "extra_leases": hints.get(name, 0)} for name in names],
+        "next_after": names[-1] if not member_login and len(hints) > limit else None,
+    }

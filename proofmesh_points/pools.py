@@ -122,11 +122,14 @@ async def _log_pool_change(conn, snapshot, delta, reason_kind, now, ref_claim_id
 
 
 async def _save_pool(conn, before, refilled, after, reason_kind, now, ref_claim_id=None, policy_id=None):
+    # A late refund may arrive after refill has filled the bucket. Audit the
+    # gross return and the discarded excess separately, persisting only the cap.
+    capped = replace(after, available_balance=min(after.available_balance, after.max_capacity))
     await conn.execute("""
         UPDATE pm_points.pools
         SET available_balance=$2, refill_per_hour=$3, last_refilled_at=$4, updated_at=$5, reserved=$6
         WHERE pool_id=$1
-    """, after.pool_id, after.available_balance, after.refill_per_hour, after.last_refilled_at, now, after.reserved)
+    """, after.pool_id, capped.available_balance, after.refill_per_hour, after.last_refilled_at, now, after.reserved)
     refill_delta = refilled.available_balance - before.available_balance
     if refill_delta:
         await _log_pool_change(conn, refilled, refill_delta, "STREAM_REFILL", now)
@@ -134,7 +137,21 @@ async def _save_pool(conn, before, refilled, after, reason_kind, now, ref_claim_
         conn, after, after.available_balance - refilled.available_balance, reason_kind, now,
         ref_claim_id, policy_id,
     )
-    return replace(after, updated_at=now)
+    if capped.available_balance < after.available_balance:
+        await _log_pool_change(conn, capped, capped.available_balance - after.available_balance,
+                               "CAPACITY_OVERFLOW", now, ref_claim_id, policy_id)
+    return replace(capped, updated_at=now)
+
+
+async def refund_pool(conn: asyncpg.Connection, pool_id: str, amount: Decimal, *,
+                      ref_claim_id: str, policy_id: str) -> None:
+    """Return a disbursement to free funds without reopening a paid window."""
+    if amount <= ZERO:
+        raise ValueError("Refund must be positive")
+    before, now = await _get_pool(conn, pool_id, for_update=True)
+    refilled = refill(before, now)
+    after = replace(refilled, available_balance=refilled.available_balance + amount)
+    await _save_pool(conn, before, refilled, after, "REVERSAL", now, ref_claim_id, policy_id)
 
 
 async def reserve_compute(conn: asyncpg.Connection, amount: Decimal) -> None:

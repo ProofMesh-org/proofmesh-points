@@ -441,3 +441,31 @@ async def test_legacy_ambiguous_credit_is_matched_only_by_its_receipt(settlement
     receipt.update(idempotency_key=uuid4().hex, target_key="node:a:b:c")
     receipt["evidence"].update(task_id="a", node_id="b:c")
     assert (await client.post("/v1/claims", json=receipt)).json()["granted"]
+
+
+async def test_compute_shortfall_then_refund_preserves_other_reservations(settlement, capsys):
+    client, conn = settlement
+    start = datetime(2021, 1, 1, tzinfo=UTC)
+    first, other = machine("first", 1), machine("other", 1)
+    body = window_claim(start, first, [first, other])
+    await conn.execute("""
+        UPDATE pm_points.pools SET available_balance=0,refill_per_hour=25,
+            last_refilled_at=clock_timestamp()+interval '1 hour' WHERE pool_id='compute_pool'
+    """)
+    assert (await client.post("/v1/claims", json=body)).status_code == 503
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["event"] == "points.claim.failed" and failure["pool_id"] == "compute_pool"
+    assert failure["decision_code"] == "RETRYABLE_POOL_SHORTFALL"
+    await adjust_pool(conn, "compute_pool", delta="12.50")
+    award = (await client.post("/v1/claims", json=body)).raise_for_status().json()
+    reversal = {"claim_type": "REVERSAL", "idempotency_key": uuid4().hex,
+                "original_ledger_id": award["ledger_event_id"]}
+    result = (await client.post("/v1/claims", json=reversal)).raise_for_status().json()
+    assert result["awarded_score"] == -6.25 and result["user_total_score_after"] == 0
+    assert tuple(await conn.fetchrow("""
+        SELECT p.available_balance, p.reserved, w.reserved, b.compute_score
+        FROM pm_points.pools p, pm_points.compute_windows w, pm_points.member_balances b
+        WHERE p.pool_id='compute_pool' AND w.window_start=$1 AND b.user_id=$2
+    """, start, first.user_id)) == (12.50, 6.25, 6.25, 0)
+    second = window_claim(start, other, [first, other])
+    assert (await client.post("/v1/claims", json=second)).json()["awarded_score"] == 6.25

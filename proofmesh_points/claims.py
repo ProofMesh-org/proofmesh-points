@@ -8,22 +8,46 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from .events import emit
 from .experiments import Pricing, load_config, price_batch, record_evaluations
-from .pools import InsufficientFunds, debit_pool, read_pool, record_credit, reserve_compute
+from .pools import InsufficientFunds, debit_pool, read_pool, record_credit, refund_pool, reserve_compute
 from .quotes import TargetKey, lock_quote_user, outstanding_experiment_delta, proof_key
 from .strategies import repeated_template
 
 router = APIRouter()
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+RequestKey = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1800, pattern=r"^[^\x00]+$"),
+]
 CENT = Decimal("0.01")
 ZERO = Decimal(0)
 
 
+class Reversal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_type: Literal["REVERSAL"]
+    idempotency_key: RequestKey
+    original_idempotency_key: RequestKey | None = None
+    original_ledger_id: Identifier | None = Field(default=None, pattern=r"^[^\x00]+$")
+
+    @model_validator(mode="after")
+    def validate_reference(self):
+        if (self.original_idempotency_key is None) == (self.original_ledger_id is None):
+            raise ValueError("Supply exactly one original reference")
+        return self
+
+
+class PoolShortfall(HTTPException):
+    def __init__(self, pool_id: str, detail: str):
+        super().__init__(503, detail)
+        self.pool_id = pool_id
+
+
 class Claim(BaseModel):
-    idempotency_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1800)]
+    idempotency_key: RequestKey
     user_id: Identifier
     member_login: Identifier
     claim_type: Literal["PROOF_SOLVED", "DECOMP_ACCEPTED", "VERIFIER_UPTIME_30M"]
@@ -131,7 +155,7 @@ async def read_compute(conn, claim: Claim) -> str | tuple[str, Pricing, datetime
         reserved = sum(shares.values(), ZERO)
         # Funding determines when the window can open, never the size of its shares.
         if not budget or reserved > pool.spendable_balance:
-            raise HTTPException(503, "Compute window awaits pool replenishment")
+            raise PoolShortfall("compute_pool", "Compute window awaits pool replenishment")
         await reserve_compute(conn, reserved)
         await conn.execute(
             """INSERT INTO pm_points.compute_windows(window_start, roster, budget, reserved)
@@ -353,12 +377,13 @@ async def adjudicate(conn, claim: Claim):
                 )
     except InsufficientFunds:
         if compute:
-            raise HTTPException(503, "Compute share awaits pool replenishment")
+            raise PoolShortfall("compute_pool", "Compute share awaits pool replenishment")
         if quote:
             if circuit_open:
                 emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
                      decision_code="EXPERIMENT_POOL_BUDGET")
-            raise HTTPException(status_code=503, detail="Locked award awaits pool replenishment")
+            raise PoolShortfall("experiment_pool" if circuit_open else pool_id,
+                                "Locked award awaits pool replenishment")
         response["decision_code"] = "REJECTED_POOL_BUDGET"
         return response, pool_id, circuit_open
 
@@ -373,29 +398,119 @@ async def adjudicate(conn, claim: Claim):
     return response, pool_id, circuit_open
 
 
-@router.post("/v1/claims")
-async def submit_claim(request: Request, claim: Claim):
-    started = perf_counter()
+async def reverse_credit(conn, claim: Reversal):
+    # Both reference forms serialize on the same original, even with different
+    # request keys. Check for a winner in a new statement after acquiring the lock.
+    column = "ledger_id" if claim.original_ledger_id else "idempotency_key"
+    original = await conn.fetchrow(
+        f"SELECT * FROM pm_points.credit_ledger WHERE {column}=$1 FOR UPDATE",
+        claim.original_ledger_id or claim.original_idempotency_key,
+    )
+    if original is None:
+        raise HTTPException(404, "Original credit not found")
+    original_id = original["ledger_id"]
+    score = original["awarded_score"]
+    if original["claim_type"] == "REVERSAL" or score <= ZERO:
+        raise HTTPException(409, "Expected a positive original credit")
+    if await conn.fetchval(
+        "SELECT 1 FROM pm_points.credit_ledger WHERE reverses_ledger_id=$1", original_id,
+    ):
+        raise HTTPException(409, "Credit already reversed")
+
+    # A cohort award may span two pools. Follow the actual debits in the
+    # settlement lock order (experiment before solve), never today's pricing.
+    charges = await conn.fetch("""
+        SELECT pool_id, -delta AS amount FROM pm_points.pool_ledger
+        WHERE ref_claim_id=$1 AND reason_kind='CLAIM_DISBURSE'
+        ORDER BY pool_id
+    """, original_id)
+    if (any(row["amount"] <= ZERO for row in charges)
+            or sum(row["amount"] for row in charges) != score):
+        raise HTTPException(409, "Original disbursements do not reconcile")
+    ledger_id = f"led_{uuid4().hex}"
+    for row in charges:
+        await refund_pool(conn, row["pool_id"], row["amount"], ref_claim_id=ledger_id,
+                          policy_id=original["policy_id"])
+
+    # Keep the current login if the member has since renamed. Fail closed
+    # instead of flooring an inconsistent materialized balance.
+    compute = original["pool_id"] == "compute_pool"
+    total = await conn.fetchval("""
+        UPDATE pm_points.member_balances
+        SET total_score=total_score-$2, solve_score=solve_score-$3,
+            compute_score=compute_score-$4, legacy_shadow_score=legacy_shadow_score-$5,
+            updated_at=clock_timestamp()
+        WHERE user_id=$1 AND total_score >= $2 AND solve_score >= $3
+          AND compute_score >= $4 AND legacy_shadow_score >= $5
+        RETURNING total_score
+    """, original["user_id"], score, ZERO if compute else score, score if compute else ZERO,
+        original["legacy_equiv_score"])
+    if total is None:
+        raise HTTPException(409, "Member balance does not cover the credit")
+    await conn.execute("""
+        INSERT INTO pm_points.credit_ledger
+            (ledger_id, idempotency_key, user_id, member_login, pool_id, claim_type, target_key,
+             awarded_score, legacy_equiv_score, policy_id, matched_quote_id, reverses_ledger_id)
+        SELECT $1, $2, user_id, member_login, pool_id, 'REVERSAL', target_key,
+               -awarded_score, -legacy_equiv_score, policy_id, matched_quote_id, ledger_id
+        FROM pm_points.credit_ledger WHERE ledger_id=$3
+    """, ledger_id, claim.idempotency_key, original_id)
+    return {
+        "idempotency_key": claim.idempotency_key, "user_id": original["user_id"],
+        "granted": True, "decision_code": "REVERSED", "awarded_score": float(-score),
+        "matched_quote_id": original["matched_quote_id"], "ledger_event_id": ledger_id,
+        "user_total_score_after": float(total), "encouragement": "",
+    }, original["pool_id"], False
+
+
+async def settle(conn, claim: Claim | Reversal):
     payload = claim.model_dump_json()
-    async with request.app.state.pool.acquire() as conn, conn.transaction():
-        await lock_name(conn, "request", claim.idempotency_key)
-        replay = await conn.fetchrow(
-            """SELECT (request_payload=$2::jsonb) AS matches, response::text
-               FROM pm_points.claim_decisions WHERE idempotency_key=$1""",
-            claim.idempotency_key, payload,
-        )
-        if replay:
-            if not replay["matches"]:
-                raise HTTPException(status_code=409, detail="Idempotency key already used")
-            return json.loads(replay["response"])
+    await lock_name(conn, "request", claim.idempotency_key)
+    replay = await conn.fetchrow("""
+        SELECT d.request_payload=$2::jsonb AS matches, d.response::text, d.created_at, c.pool_id
+        FROM pm_points.claim_decisions d
+        LEFT JOIN pm_points.credit_ledger c USING (idempotency_key)
+        WHERE d.idempotency_key=$1
+    """, claim.idempotency_key, payload)
+    if replay:
+        if not replay["matches"]:
+            raise HTTPException(409, "Idempotency key already used")
+        response = json.loads(replay["response"])
+        # Rejections and older, minimal responses have no stable award to re-emit.
+        pool_id = replay["pool_id"] if response.get("ledger_event_id") else None
+        return response, pool_id, False, replay["created_at"]
+
+    if isinstance(claim, Reversal):
+        # Historical credits may lack an associated decision. Their keys are
+        # still occupied, including when the caller reuses the original key.
+        if await conn.fetchval(
+            "SELECT 1 FROM pm_points.credit_ledger WHERE idempotency_key=$1", claim.idempotency_key,
+        ):
+            raise HTTPException(409, "Idempotency key already used")
+        response, pool_id, circuit_open = await reverse_credit(conn, claim)
+    else:
         response, pool_id, circuit_open = await adjudicate(conn, claim)
-        await conn.execute(
-            "INSERT INTO pm_points.claim_decisions(idempotency_key,request_payload,response) VALUES($1,$2::jsonb,$3::jsonb)",
-            claim.idempotency_key, payload, json.dumps(response),
-        )
-    emit("points.claim.adjudicated", pool_id=pool_id, granted=response["granted"],
-         decision_code=response["decision_code"], awarded_score=response["awarded_score"],
-         latency_ms=(perf_counter() - started) * 1000)
+    created_at = await conn.fetchval("""
+        INSERT INTO pm_points.claim_decisions(idempotency_key,request_payload,response)
+        VALUES($1,$2::jsonb,$3::jsonb) RETURNING created_at
+    """, claim.idempotency_key, payload, json.dumps(response))
+    return response, pool_id, circuit_open, created_at
+
+
+@router.post("/v1/claims")
+async def submit_claim(request: Request, claim: Annotated[Claim | Reversal, Field(discriminator="claim_type")]):
+    started = perf_counter()
+    try:
+        async with request.app.state.pool.acquire() as conn, conn.transaction():
+            response, pool_id, circuit_open, created_at = await settle(conn, claim)
+    except PoolShortfall as exc:
+        emit("points.claim.failed", pool_id=exc.pool_id, granted=False,
+             decision_code="RETRYABLE_POOL_SHORTFALL", latency_ms=(perf_counter() - started) * 1000)
+        raise
+    if pool_id:
+        emit("points.claim.adjudicated", ledger_id=response["ledger_event_id"], occurred_at=created_at,
+             pool_id=pool_id, granted=response["granted"], decision_code=response["decision_code"],
+             awarded_score=response["awarded_score"], latency_ms=(perf_counter() - started) * 1000)
     if circuit_open:
         emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
              decision_code="EXPERIMENT_POOL_BUDGET")

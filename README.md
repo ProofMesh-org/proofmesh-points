@@ -27,6 +27,30 @@ Set `PROOFMESH_POINTS_SERVICE_URL` and `PROOFMESH_POINTS_SERVICE_TOKEN` in the H
 - For PMEV, configure a separate `PROOFMESH_PMEV_SETTLEMENT_TOKEN` in the Host and trusted local coordinator. Send a Bearer-authenticated `POST /internal/verifiers/settle-window` with UTC `window_start` at minute 00 or 30 and a complete `workers` array after the window closes. Each entry carries `worker_id`, `user_id`, `member_login`, `uptime_ratio`, `env_fault_count`, `timeout_reject_count`, `verified_jobs_weighted`, `sandbox_ok` and `lcas_warm`. Retry the same window with the same roster. Uptime estimates and settlement use the configured half-hour slice. The first eligible claim reserves the sum of independently rounded shares. If free funds cannot cover that sum, Points returns 503 before recording the window or decision. The admin pool balance includes unpaid shares, so only `available_balance - reserved` is free for other windows. Each credit reduces both balances. Retry HTTP 503 with the same payload and key after replenishment, including for windows opened before reservations were introduced.
 - The solve, compute and experiment buckets start at 65%, 25% and 10% of capacity. Only locked solve claims may use the 15% reserve. Compute allocates 30% of its half-hour budget to eligible standby and 70% by work. The experiment pool cannot overdraw. Reads expose `/v1/leaderboard`, `/v1/members/{user_id}/quota-snapshot` and `/v1/incentive-policy-public`.
 
+### Reversing an award
+
+Send an authenticated `POST /v1/claims` with a new request key and exactly one original reference. Use the original response's `ledger_event_id` as `original_ledger_id`, or replace that field with `original_idempotency_key`.
+
+```json
+{"claim_type":"REVERSAL","idempotency_key":"undo-42","original_ledger_id":"led_example"}
+```
+
+A successful reversal returns `decision_code="REVERSED"` and a negative `awarded_score`. The original remains settled and its quote stays consumed. Each funding pool gets its recorded debit back, with any excess above capacity recorded separately as `CAPACITY_OVERFLOW`. Paid compute shares return to free funds and unpaid reservations stay intact. Retry the identical request for the original reversal response. An unknown credit returns 404. A changed request under an existing key, a second reversal, a reversal of a reversal or inconsistent accounting returns 409.
+
+### Host quota cache
+
+Use the same service authentication for `GET /v1/quota-snapshot?member_login=alice&member_login=bob`. Supply up to 200 exact logins. The response groups balances by login, preserves first-request order and gives unknown logins zero extra leases. Omit the batch to page through all logins in ascending order. Set `limit` from 1 to 200 (default 100) and pass each non-null `next_after` as `after` for the next page.
+
+```json
+{"snapshot_ts":"2026-12-30T00:00:00Z","policy_epoch":"initial","members":[{"member_login":"alice","extra_leases":1}],"next_after":null}
+```
+
+Each page reads balances and policy epoch together. Cache briefly, refresh on epoch change and fall back to the Host default quota on failure.
+
+### Settlement telemetry
+
+Deduplicate JSON lines by `event_id`. Award and reversal retries preserve the opaque ID and decision timestamp. Other observations have independent IDs. A retryable pool shortfall emits `points.claim.failed` with `granted=false`, `decision_code="RETRYABLE_POOL_SHORTFALL"` and the funding pool. The HTTP 503 leaves the request key available for retry.
+
 ## Experiments and replay
 
 `GET /admin/v1/pools`, `GET /admin/v1/pools/{pool_id}/ledger` and `GET /admin/v1/experiments` expose the operational view. Patch settings through `POST /admin/v1/policy`. The following example uses a legacy baseline, an isolated shadow run, a cohort with a baseline floor, and a task-specific override. Existing quotes survive policy updates.
@@ -51,10 +75,11 @@ Replay reads recorded claims or JSONL rows with `occurred_at`, `features` and op
 
 ## Verification
 
-Use disposable databases. Tests and load generation write real records. Set `POINTS_TEST_DATABASE_URL` for pytest. For benchmarking, start a separate service on port 18767 against a fresh database. The benchmark checks that each measured award matches its quote.
+Use disposable databases. Tests and load generation write real records. Set `POINTS_TEST_DATABASE_URL` to a PostgreSQL 16 test database URL with the database name in the path. The migration, concurrency and staging checks require a test role with `CREATEDB`. They create and drop uniquely named scratch databases on that server. Install the test extra for HTTPX. The staging verifier replays simulated receipts through the in-process API, restarting the app and its connection pool to test durable quotes. It needs no running Host or live service token. For benchmarking, start a separate service on port 18767 against a fresh database. The benchmark checks that each measured award matches its quote.
 
 ```sh
 python -m pytest -q
+scripts/verify_staging_invariants.py
 python scripts/benchmark_points.py --isolated-test-db --samples 200 --batch 50
 python scripts/benchmark_points.py --isolated-test-db --samples 200 --batch 200
 ```
