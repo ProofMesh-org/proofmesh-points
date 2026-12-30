@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..pools import refund_pool
 from .adjudication import adjudicate
 from .models import ZERO, Claim, Reversal
@@ -76,7 +77,10 @@ async def reverse_credit(conn, claim: Reversal):
     }, original["pool_id"], False
 
 
-async def settle(conn, claim: Claim | Reversal):
+async def settle(
+    conn, claim: Claim | Reversal, *,
+    max_retryable_future_skew_secs: float = DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS,
+):
     payload = claim.model_dump_json()
     await lock_name(conn, "request", claim.idempotency_key)
     replay = await conn.fetchrow("""
@@ -102,7 +106,9 @@ async def settle(conn, claim: Claim | Reversal):
             raise HTTPException(409, "Idempotency key already used")
         response, pool_id, circuit_open = await reverse_credit(conn, claim)
     else:
-        response, pool_id, circuit_open = await adjudicate(conn, claim)
+        response, pool_id, circuit_open = await adjudicate(
+            conn, claim, max_retryable_future_skew_secs,
+        )
     created_at = await conn.fetchval("""
         INSERT INTO pm_points.claim_decisions(idempotency_key,request_payload,response)
         VALUES($1,$2::jsonb,$3::jsonb) RETURNING created_at

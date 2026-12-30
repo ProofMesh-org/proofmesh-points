@@ -27,6 +27,7 @@ from .claims_lib.models import (
     PoolShortfall,
     RequestKey,
     Reversal,
+    RetryableClockSkew,
     WindowReceipt,
     WorkerReceipt,
 )
@@ -83,7 +84,14 @@ async def submit_claim(request: Request, claim: Annotated[Claim | Reversal, Fiel
     started = perf_counter()
     try:
         async with request.app.state.pool.acquire() as conn, conn.transaction():
-            response, pool_id, circuit_open, created_at = await settle(conn, claim)
+            response, pool_id, circuit_open, created_at = await settle(
+                conn, claim,
+                max_retryable_future_skew_secs=request.app.state.settings.max_retryable_future_skew_secs,
+            )
+    except RetryableClockSkew as exc:
+        emit("points.claim.failed", pool_id=exc.pool_id, granted=False,
+             decision_code="RETRYABLE_CLOCK_SKEW", latency_ms=(perf_counter() - started) * 1000)
+        raise
     except PoolShortfall as exc:
         emit("points.claim.failed", pool_id=exc.pool_id, granted=False,
              decision_code="RETRYABLE_POOL_SHORTFALL", latency_ms=(perf_counter() - started) * 1000)

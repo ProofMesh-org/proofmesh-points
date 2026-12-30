@@ -45,6 +45,19 @@ class PoolShortfall(HTTPException):
         self.pool_id = pool_id
 
 
+class RetryableClockSkew(HTTPException):
+    def __init__(self, pool_id: str):
+        super().__init__(
+            503,
+            {
+                "code": "RETRYABLE_CLOCK_SKEW",
+                "retryable": True,
+                "message": "Receipt timestamp is ahead of the Points database clock",
+            },
+        )
+        self.pool_id = pool_id
+
+
 class Claim(BaseModel):
     idempotency_key: RequestKey
     user_id: Identifier

@@ -4,17 +4,21 @@ import json
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..events import emit
 from ..experiments import Pricing, load_config, price_batch, record_evaluations
 from ..pools import InsufficientFunds, debit_pool, read_pool, record_credit
 from ..quotes import lock_quote_user, outstanding_experiment_delta, proof_key
 from ..strategies import has_verified_leaf
-from .models import CENT, ZERO, Claim, PoolShortfall
+from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew
 from .receipts import proof_target, read_compute
-from .storage import balance, lock_name
+from .storage import balance, database_now, lock_name
 
 
-async def adjudicate(conn, claim: Claim):
+async def adjudicate(
+    conn, claim: Claim,
+    max_retryable_future_skew_secs: float = DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS,
+):
     compute = claim.claim_type == "VERIFIER_UPTIME_30M"
     pool_id = "compute_pool" if compute else "solve_pool"
     response = {
@@ -30,7 +34,7 @@ async def adjudicate(conn, claim: Claim):
     target = None
     reserved_window = None
     if compute:
-        result = await read_compute(conn, claim)
+        result = await read_compute(conn, claim, max_retryable_future_skew_secs)
         if isinstance(result, str):
             response["decision_code"] = result
             return response, pool_id, False
@@ -91,7 +95,11 @@ async def adjudicate(conn, claim: Claim):
                 settled_at = datetime.fromtimestamp(receipt_time, timezone.utc)  # noqa: UP017
             except (TypeError, ValueError, OverflowError, OSError):
                 return response, pool_id, False
-            if settled_at > await conn.fetchval("SELECT clock_timestamp()"):
+            now = await database_now(conn)
+            future_skew_secs = (settled_at - now).total_seconds()
+            if future_skew_secs > 0:
+                if future_skew_secs <= max_retryable_future_skew_secs:
+                    raise RetryableClockSkew(pool_id)
                 return response, pool_id, False
         # Renewal and archival share the member lock with settlement, keeping the
         # selected quote immutable until the award and consumption commit.

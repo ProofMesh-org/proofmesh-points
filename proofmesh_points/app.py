@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import __version__, admin, claims, db, leaderboard, quotes
+from .config import PointsSettings
 from .events import emit, flush
 from .experiments import load_config
 from .pools import read_pool
@@ -42,7 +43,12 @@ async def authorize(request: Request) -> None:
         raise HTTPException(401, "invalid_service_token", headers={"WWW-Authenticate": "Bearer"})
 
 
-def create_app(*, database_url: str | None = None, service_token: str | None = None) -> FastAPI:
+def create_app(
+    *, database_url: str | None = None, service_token: str | None = None,
+    max_retryable_future_skew_secs: float | None = None,
+) -> FastAPI:
+    settings = PointsSettings.from_env(max_retryable_future_skew_secs)
+
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         url = database_url or os.getenv("POINTS_DATABASE_URL") or os.getenv("DATABASE_URL")
@@ -67,6 +73,7 @@ def create_app(*, database_url: str | None = None, service_token: str | None = N
 
     api = FastAPI(title="ProofMesh Points", version=__version__, lifespan=lifespan,
                   openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
+    api.state.settings = settings
 
     @api.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):

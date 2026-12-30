@@ -6,12 +6,13 @@ from decimal import ROUND_DOWN, Decimal
 
 from pydantic import ValidationError
 
+from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..experiments import Pricing
 from ..pools import read_pool, reserve_compute
 from ..quotes import proof_key
 from ..strategies import repeated_template
-from .models import CENT, ZERO, Claim, PoolShortfall, WindowReceipt, WorkerReceipt
-from .storage import lock_name
+from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew, WindowReceipt, WorkerReceipt
+from .storage import database_now, lock_name
 
 
 def compute_shares(budget: Decimal, roster: list[WorkerReceipt]) -> dict[str, Decimal]:
@@ -31,7 +32,10 @@ def compute_share(budget: Decimal, worker: WorkerReceipt, roster: list[WorkerRec
     return compute_shares(budget, roster).get(worker.worker_id, ZERO)
 
 
-async def read_compute(conn, claim: Claim) -> str | tuple[str, Pricing, datetime | None]:
+async def read_compute(
+    conn, claim: Claim,
+    max_retryable_future_skew_secs: float = DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS,
+) -> str | tuple[str, Pricing, datetime | None]:
     try:
         window = WindowReceipt.model_validate(claim.evidence)
     except ValidationError:
@@ -40,8 +44,13 @@ async def read_compute(conn, claim: Claim) -> str | tuple[str, Pricing, datetime
     if start.tzinfo is None:
         return "REJECTED_INVALID_WINDOW_RECEIPT"
     start = start.astimezone(timezone.utc)  # noqa: UP017
-    now = await conn.fetchval("SELECT clock_timestamp()")
-    if start.minute not in (0, 30) or start.second or start.microsecond or start + timedelta(minutes=30) > now:
+    now = await database_now(conn)
+    window_end = start + timedelta(minutes=30)
+    if start.minute not in (0, 30) or start.second or start.microsecond:
+        return "REJECTED_INVALID_WINDOW_RECEIPT"
+    if window_end > now:
+        if (window_end - now).total_seconds() <= max_retryable_future_skew_secs:
+            raise RetryableClockSkew("compute_pool")
         return "REJECTED_INVALID_WINDOW_RECEIPT"
     workers = {worker.worker_id: worker for worker in window.workers}
     worker = workers.get(window.worker_id)

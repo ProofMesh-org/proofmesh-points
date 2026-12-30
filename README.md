@@ -4,7 +4,7 @@ Private scoring and settlement service for ProofMesh. Run on a trusted loopback 
 
 ## Start a service
 
-Use Python 3.11 or newer. Provide `POINTS_DATABASE_URL` and a random `POINTS_SERVICE_TOKEN` through the service manager. Startup takes a PostgreSQL advisory lock and applies the numbered migrations to `pm_points`. The database role needs access to create this schema and its objects on first use.
+Use Python 3.11 or newer. Provide `POINTS_DATABASE_URL` and a random `POINTS_SERVICE_TOKEN` through the service manager. `PM_POINTS_MAX_RETRYABLE_FUTURE_SKEW_SECS` optionally sets the bounded future-receipt retry window. It defaults to 300 seconds and accepts values from 0 through 86,400 seconds. Startup takes a PostgreSQL advisory lock and applies the numbered migrations to `pm_points`. The database role needs access to create this schema and its objects on first use.
 
 ```sh
 python3.11 -m venv .venv

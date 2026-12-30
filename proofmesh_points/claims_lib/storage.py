@@ -1,5 +1,6 @@
 """Advisory locks and member balance reads."""
 
+from datetime import datetime
 from decimal import Decimal
 
 from .models import ZERO
@@ -15,3 +16,7 @@ async def balance(conn, user_id: str) -> Decimal:
     return await conn.fetchval(
         "SELECT total_score FROM pm_points.member_balances WHERE user_id=$1", user_id
     ) or ZERO
+
+
+async def database_now(conn) -> datetime:
+    return await conn.fetchval("SELECT clock_timestamp()")
