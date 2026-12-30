@@ -118,10 +118,17 @@ def legacy_contributions(nodes: Sequence[Feature]) -> dict[str, float]:
 
 
 def _same_author(feature: Feature) -> bool:
+    if feature.get("self_decomposed") is True:
+        return True
     author = canonical(_host_member(feature.get("parent_author")))
-    return feature.get("self_decomposed") is True or bool(author and author in {
-        canonical(_host_member(feature.get("member_login"))), canonical(_host_member(feature.get("user_id"))),
-    })
+    login = canonical(feature.get("member_login"))
+    if not login:
+        # A provider namespace is not a member name. Only use the user ID
+        # fallback for bare logins and Host worker labels.
+        login = canonical(feature.get("user_id"))
+        if login.startswith(("github:", "gitlab:", "google:", "oauth:", "oidc:")):
+            return False
+    return bool(author and author == _host_member(login))
 
 
 def _decomposition(feature: Feature, base: float) -> float:

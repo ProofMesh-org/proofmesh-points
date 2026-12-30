@@ -35,6 +35,11 @@ class PoolSnapshot:
         return self.available_balance - self.reserved
 
     @property
+    def compute_slice(self) -> Decimal:
+        """Configured half-hour budget, independent of current funding."""
+        return (self.refill_per_hour / 2).quantize(CREDIT_UNIT, rounding=ROUND_DOWN)
+
+    @property
     def thermostat_coeff(self) -> Decimal:
         return thermostat(self.available_balance, self.target_balance)
 

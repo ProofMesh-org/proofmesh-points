@@ -380,7 +380,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 prices = await price_batch(conn, target_data, query.user_id, **feature_args)
                 if any(targets[key].target_type == "verifier_uptime_30m" for key in pending):
                     compute = await read_pool(conn, "compute_pool")
-                    budget = min(compute.refill_per_hour / 2, compute.spendable_balance)
+                    budget = compute.compute_slice
                     for index, key in enumerate(pending):
                         target = targets[key]
                         if target.target_type == "verifier_uptime_30m":

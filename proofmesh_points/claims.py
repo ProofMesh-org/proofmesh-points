@@ -126,12 +126,11 @@ async def read_compute(conn, claim: Claim) -> str | tuple[str, Pricing, datetime
         reserved_window = start if window_row["reserved"] else None
     else:
         pool = await read_pool(conn, "compute_pool", for_update=True)
-        limit = pool.refill_per_hour / 2
-        budget = min(limit, pool.spendable_balance).quantize(CENT, rounding=ROUND_DOWN)
+        budget = pool.compute_slice
         shares = compute_shares(budget, window.workers)
         reserved = sum(shares.values(), ZERO)
-        if not budget or (not reserved and pool.spendable_balance < limit):
-            # Don't freeze an empty window while another window holds the funds.
+        # Funding determines when the window can open, never the size of its shares.
+        if not budget or reserved > pool.spendable_balance:
             raise HTTPException(503, "Compute window awaits pool replenishment")
         await reserve_compute(conn, reserved)
         await conn.execute(

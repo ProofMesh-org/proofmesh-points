@@ -98,7 +98,7 @@ async def test_compute_quote_reports_standby_estimate():
                 "targets": [{"target_key": "uptime:worker-1",
                              "target_type": "verifier_uptime_30m", "estimated_healthy_workers": 3}],
             })).raise_for_status().json()["quotes"][0]
-            expected = min(compute.refill_per_hour / 2, compute.available_balance) / 10
+            expected = compute.compute_slice / 10
             assert abs(Decimal(str(result["quoted_score"])) - expected) < Decimal("0.01")
             assert result["score_hint"] == "estimated_per_30m_window"
             assert result["reward_tier"] == "STANDARD"

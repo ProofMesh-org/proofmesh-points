@@ -262,6 +262,51 @@ async def test_interrupted_window_holds_unpaid_shares_and_retries_after_refill(s
     assert await balances() == (0, 0, 0)
 
 
+async def test_partial_funding_retries_full_slice_without_recording_a_decision(settlement):
+    client, conn = settlement
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    a, b = machine("a", 1), machine("b", 1)
+    await conn.execute("""
+        UPDATE pm_points.pools SET available_balance=12.52, refill_per_hour=25,
+            last_refilled_at=clock_timestamp()+interval '1 hour' WHERE pool_id='compute_pool'
+    """)
+    first = await client.post("/v1/claims", json=window_claim(start, a, [a, b]))
+    assert first.raise_for_status().json()["awarded_score"] == 6.25
+
+    next_start = start + timedelta(minutes=30)
+    idle, active = machine("idle"), machine("active", 1)
+    claim = window_claim(next_start, idle, [idle, active])
+    assert (await client.post("/v1/claims", json=claim)).status_code == 503
+    assert not await conn.fetchval("SELECT 1 FROM pm_points.compute_windows WHERE window_start=$1", next_start)
+    assert not await conn.fetchval("SELECT 1 FROM pm_points.claim_decisions WHERE idempotency_key=$1",
+                                   claim["idempotency_key"])
+    pool = await conn.fetchrow("SELECT available_balance, reserved FROM pm_points.pools WHERE pool_id='compute_pool'")
+    assert tuple(pool) == (Decimal("6.27"), Decimal("6.25"))
+
+    estimate = await client.post("/v1/quotes", json={
+        "user_id": idle.user_id,
+        "targets": [{"target_type": "verifier_uptime_30m", "target_key": "uptime:idle",
+                     "estimated_healthy_workers": 2}],
+    })
+    assert estimate.raise_for_status().json()["quotes"][0]["quoted_score"] == 1.87
+
+    # Exactly 12.49 free covers the rounded shares, one cent below the slice.
+    await adjust_pool(conn, "compute_pool", delta="12.47")
+    paid = (await client.post("/v1/claims", json=claim)).raise_for_status().json()
+    assert paid["awarded_score"] == 1.87
+    assert (await client.post("/v1/claims", json=claim)).json() == paid
+    window = await conn.fetchrow("SELECT budget, reserved FROM pm_points.compute_windows WHERE window_start=$1",
+                                 next_start)
+    assert tuple(window) == (Decimal("12.50"), Decimal("10.62"))
+    work = await client.post("/v1/claims", json=window_claim(next_start, active, [idle, active]))
+    assert work.raise_for_status().json()["awarded_score"] == 10.62
+    remaining = await client.post("/v1/claims", json=window_claim(start, b, [a, b]))
+    assert remaining.raise_for_status().json()["awarded_score"] == 6.25
+    assert await conn.fetchval("""
+        SELECT available_balance=0 AND reserved=0 FROM pm_points.pools WHERE pool_id='compute_pool'
+    """)
+
+
 async def test_legacy_unfunded_share_is_retryable(settlement):
     client, conn = settlement
     start = datetime(2020, 1, 1, tzinfo=UTC)
@@ -335,29 +380,40 @@ async def test_colon_pairs_have_independent_quotes_and_credits(settlement, decom
         assert duplicate.json()["decision_code"] == "REJECTED_TARGET_ALREADY_SETTLED"
 
 
-async def test_self_solve_discount_for_locked_and_realtime_claims(settlement):
+@pytest.mark.parametrize("user_id,login,author,score", [
+    ("github:123456", "Alice", "alice:prover-1", 5.08),
+    ("github:123456", "Alice", "GitHub:prover-1", 8.24),
+    ("bob:prover-2", "Alice", "BoB:prover-1", 8.24),
+    ("github:123456", None, "GitHub:prover-1", 8.24),
+    ("OAuth:subject", None, "oauth:prover-1", 8.24),
+    ("ALICE:prover-2", None, "alice:prover-1", 5.08),
+])
+async def test_self_solve_discount_for_locked_and_realtime_claims(settlement, user_id, login, author, score):
     client, conn = settlement
     await conn.execute("UPDATE pm_points.pools SET available_balance=max_capacity WHERE pool_id='solve_pool'")
-    member = {"user_id": uuid4().hex, "member_login": "Alice"}
-    for author, score in [("alice:prover-1", 5.08), ("BoB:prover-1", 8.24)]:
-        for locked in (True, False):
-            task = uuid4().hex
-            key = f"node:{task}:root"
-            quote = None
-            if locked:
-                response = await client.post("/v1/quotes", json={
-                    **member, "targets": [{"target_key": key, "parent_author": author}],
-                })
-                quote = response.raise_for_status().json()["quotes"][0]
-                assert quote["quoted_score"] == score
-            response = await client.post("/v1/claims", json={
-                **member, "claim_type": "PROOF_SOLVED", "target_key": key, "idempotency_key": uuid4().hex,
-                "evidence": {"task_id": task, "node_id": "root", "verifier_verdict": "VERIFIED",
-                             "parent_author": author},
+    member = {"user_id": user_id}
+    if login:
+        member["member_login"] = login
+    for locked in (True, False):
+        task = uuid4().hex
+        key = f"node:{task}:root"
+        quote = None
+        if locked:
+            response = await client.post("/v1/quotes", json={
+                **member, "targets": [{"target_key": key, "parent_author": author}],
             })
-            award = response.raise_for_status().json()
-            assert award["matched_quote_id"] == (quote["quote_id"] if locked else None)
-            assert award["awarded_score"] == score
+            quote = response.raise_for_status().json()["quotes"][0]
+            assert quote["quoted_score"] == score
+        # Claims always carry the verified login, even for a login-less quote.
+        response = await client.post("/v1/claims", json={
+            "user_id": user_id, "member_login": login or "Alice", "claim_type": "PROOF_SOLVED",
+            "target_key": key, "idempotency_key": uuid4().hex,
+            "evidence": {"task_id": task, "node_id": "root", "verifier_verdict": "VERIFIED",
+                         "parent_author": author},
+        })
+        award = response.raise_for_status().json()
+        assert award["matched_quote_id"] == (quote["quote_id"] if locked else None)
+        assert award["awarded_score"] == score
 
 
 async def test_legacy_ambiguous_credit_is_matched_only_by_its_receipt(settlement):
