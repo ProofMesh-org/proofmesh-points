@@ -51,6 +51,8 @@ Each page reads balances and policy epoch together. Cache briefly, refresh on ep
 
 Deduplicate JSON lines by `event_id`. Award and reversal retries preserve the opaque ID and decision timestamp. Other observations have independent IDs. A retryable pool shortfall emits `points.claim.failed` with `granted=false`, `decision_code="RETRYABLE_POOL_SHORTFALL"` and the funding pool. The HTTP 503 leaves the request key available for retry.
 
+Telemetry is best effort. Each process sends events to a daemon writer through a 1,024-entry FIFO queue. If a sink stalls and the queue fills, new events are discarded and counted by `events.dropped_events()`. Shutdown waits up to one second for pending write attempts. Use the ledgers for authoritative settlement history.
+
 ## Experiments and replay
 
 `GET /admin/v1/pools`, `GET /admin/v1/pools/{pool_id}/ledger` and `GET /admin/v1/experiments` expose the operational view. Patch settings through `POST /admin/v1/policy`. The following example uses a legacy baseline, an isolated shadow run, a cohort with a baseline floor, and a task-specific override. Existing quotes survive policy updates.

@@ -1,8 +1,11 @@
 import asyncio
+import errno
 import json
 import os
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal
+from unittest.mock import Mock
 from uuid import UUID
 
 import asyncpg
@@ -11,7 +14,7 @@ from pydantic import ValidationError
 
 from proofmesh_points import db
 from proofmesh_points.claims import Reversal
-from proofmesh_points.events import emit
+from proofmesh_points.events import emit, flush
 from proofmesh_points.leaderboard import extra_leases
 from scripts.verify_staging_invariants import post, proof, quote, scratch_database, service, verify
 
@@ -54,6 +57,7 @@ def test_event_ids_are_opaque_and_independent_of_time_and_request_details(capsys
     for ledger in ["led_one", "led_one", "led_two", None, None]:
         emit("points.claim.adjudicated", ledger_id=ledger, occurred_at=instant, event_id="spoof",
              idempotency_key="sensitive", user_id="private", token="secret", evidence={"raw": "data"})
+    assert flush()
     records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert all(set(row) == {"event", "event_id", "ts"} for row in records)
     assert len({row["ts"] for row in records}) == 1
@@ -63,6 +67,7 @@ def test_event_ids_are_opaque_and_independent_of_time_and_request_details(capsys
 
 async def test_staging_replay(dsn, capsys):
     await verify(dsn)
+    assert flush()
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert all(UUID(event["event_id"]) for event in events)
     assert any(event["event"] == "points.experiment.circuit_breaker" for event in events)
@@ -124,6 +129,7 @@ async def test_concurrent_split_refund_replay_and_conflicts(api, capsys):
     award = await post(client, "/v1/claims", body)
     assert award["awarded_score"] == locked["quoted_score"] > 6
     assert await post(client, "/v1/claims", body) == award
+    assert flush()
     lines = capsys.readouterr().out
     assert all(private not in lines for private in ("alice", "github:1", "host:split", award["ledger_event_id"]))
     grants = [json.loads(line) for line in lines.splitlines() if "points.claim.adjudicated" in line]
@@ -232,9 +238,11 @@ async def test_locked_shortfalls_emit_safe_retryable_events(api, capsys, pool_id
         UPDATE pm_points.pools SET refill_per_hour=0, available_balance=-overdraft_limit WHERE pool_id=$1
     """, pool_id)
     body = proof("shortfall")
+    assert flush()
     capsys.readouterr()
     for _ in range(2):
         assert (await client.post("/v1/claims", json=body)).status_code == 503
+    assert flush()
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert not any(event["event"] == "points.claim.adjudicated" for event in events)
     failures = [event for event in events if event["event"] == "points.claim.failed"]
@@ -248,3 +256,37 @@ async def test_locked_shortfalls_emit_safe_retryable_events(api, capsys, pool_id
     await pool.execute("UPDATE pm_points.pools SET available_balance=max_capacity")
     result = await post(client, "/v1/claims", body)
     assert result["granted"] and result["awarded_score"] == locked["quoted_score"]
+
+
+async def test_broken_telemetry_sinks_preserve_shortfall_and_committed_award(api, monkeypatch, capsys):
+    client, pool = api
+    locked = await quote(client, "sink-failure")
+    body = proof("sink-failure")
+    await pool.execute("""
+        UPDATE pm_points.pools SET refill_per_hour=0, available_balance=-overdraft_limit
+        WHERE pool_id='solve_pool'
+    """)
+    assert flush()
+    capsys.readouterr()
+    stdout, stderr = Mock(), Mock()
+    for sink in (stdout, stderr):
+        sink.write.side_effect = OSError(errno.ENOSPC, "No space left on device")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stdout)
+        patch.setattr(sys, "stderr", stderr)
+        failed = await client.post("/v1/claims", json=body)
+        assert failed.status_code == 503
+        assert not await pool.fetchval("SELECT 1 FROM pm_points.claim_decisions")
+        await pool.execute("UPDATE pm_points.pools SET available_balance=max_capacity")
+        paid = await client.post("/v1/claims", json=body)
+        assert paid.status_code == 200
+        assert paid.json()["awarded_score"] == locked["quoted_score"]
+        assert flush()
+
+    assert stdout.write.call_count >= 2 and stderr.write.call_count >= 2
+    assert await post(client, "/v1/claims", body) == paid.json()
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.credit_ledger") == 1
+    assert flush()
+    # The same writer recovers when the sinks do.
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(row["event"] == "points.claim.adjudicated" and row["granted"] for row in events)

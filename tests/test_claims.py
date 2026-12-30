@@ -12,6 +12,7 @@ import pytest
 
 from proofmesh_points.app import create_app
 from proofmesh_points.claims import WorkerReceipt, compute_share
+from proofmesh_points.events import flush
 from proofmesh_points.pools import InsufficientFunds, adjust_pool, debit_pool
 from proofmesh_points.quotes import QuoteCache, proof_key
 from proofmesh_points import db
@@ -453,6 +454,7 @@ async def test_compute_shortfall_then_refund_preserves_other_reservations(settle
             last_refilled_at=clock_timestamp()+interval '1 hour' WHERE pool_id='compute_pool'
     """)
     assert (await client.post("/v1/claims", json=body)).status_code == 503
+    assert flush()
     failure = json.loads(capsys.readouterr().out)
     assert failure["event"] == "points.claim.failed" and failure["pool_id"] == "compute_pool"
     assert failure["decision_code"] == "RETRYABLE_POOL_SHORTFALL"

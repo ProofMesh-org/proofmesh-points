@@ -1,19 +1,59 @@
+import asyncio
+from io import StringIO
 import json
 import os
+import sys
+from threading import Event
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from proofmesh_points import events
 from proofmesh_points.app import create_app
-from proofmesh_points.events import emit
+from proofmesh_points.events import emit, flush
 
 
 def test_telemetry_drops_request_details(capsys):
     emit("points.quote.issued", strategy_id="legacy_v1", quote_count=5, token="secret",
          member_login="member", evidence={"raw": "source"})
+    assert flush()
     event = json.loads(capsys.readouterr().out)
     assert set(event) == {"ts", "event", "event_id", "strategy_id", "quote_count"}
+
+
+async def test_blocked_sink_keeps_loop_responsive_and_drops_newest(monkeypatch):
+    entered, release, timed_out = Event(), Event(), Event()
+
+    class SlowSink(StringIO):
+        def write(self, data):
+            entered.set()
+            # A synchronous regression must fail this test without hanging pytest.
+            if not release.wait(timeout=3):
+                timed_out.set()
+                release.set()
+            return super().write(data)
+
+    assert flush()
+    sink = SlowSink()
+    before = events.dropped_events()
+    capacity = events._queue.maxsize
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", sink)
+        try:
+            emit("points.quote.issued", quote_count=0)
+            assert await asyncio.to_thread(entered.wait, 1)
+            for index in range(1, capacity + 4):
+                emit("points.quote.issued", quote_count=index)
+            await asyncio.sleep(0)
+            assert not timed_out.is_set()
+            assert events.dropped_events() == before + 3
+            assert not await asyncio.to_thread(flush, 0.01)
+        finally:
+            release.set()
+            assert flush()
+    counts = [json.loads(line)["quote_count"] for line in sink.getvalue().splitlines()]
+    assert counts == list(range(capacity + 1))
 
 
 @pytest.mark.asyncio
