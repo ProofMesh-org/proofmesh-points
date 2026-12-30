@@ -28,6 +28,11 @@ class PoolSnapshot:
     refill_per_hour: Decimal
     last_refilled_at: datetime
     updated_at: datetime
+    reserved: Decimal = ZERO
+
+    @property
+    def spendable_balance(self) -> Decimal:
+        return self.available_balance - self.reserved
 
     @property
     def thermostat_coeff(self) -> Decimal:
@@ -114,9 +119,9 @@ async def _log_pool_change(conn, snapshot, delta, reason_kind, now, ref_claim_id
 async def _save_pool(conn, before, refilled, after, reason_kind, now, ref_claim_id=None, policy_id=None):
     await conn.execute("""
         UPDATE pm_points.pools
-        SET available_balance=$2, refill_per_hour=$3, last_refilled_at=$4, updated_at=$5
+        SET available_balance=$2, refill_per_hour=$3, last_refilled_at=$4, updated_at=$5, reserved=$6
         WHERE pool_id=$1
-    """, after.pool_id, after.available_balance, after.refill_per_hour, after.last_refilled_at, now)
+    """, after.pool_id, after.available_balance, after.refill_per_hour, after.last_refilled_at, now, after.reserved)
     refill_delta = refilled.available_balance - before.available_balance
     if refill_delta:
         await _log_pool_change(conn, refilled, refill_delta, "STREAM_REFILL", now)
@@ -127,6 +132,19 @@ async def _save_pool(conn, before, refilled, after, reason_kind, now, ref_claim_
     return replace(after, updated_at=now)
 
 
+async def reserve_compute(conn: asyncpg.Connection, amount: Decimal) -> None:
+    """Hold rounded window shares without recording a disbursement."""
+    points = _points(amount, CREDIT_UNIT)
+    if points < ZERO:
+        raise ValueError("Reservation must be nonnegative")
+    before, now = await _get_pool(conn, "compute_pool", for_update=True)
+    refilled = refill(before, now)
+    if points > refilled.spendable_balance:
+        raise InsufficientFunds("compute_pool")
+    after = replace(refilled, reserved=refilled.reserved + points)
+    await _save_pool(conn, before, refilled, after, "WINDOW_RESERVE", now)
+
+
 async def debit_pool(
     conn: asyncpg.Connection,
     pool_id: str,
@@ -135,6 +153,7 @@ async def debit_pool(
     ref_claim_id: str | None = None,
     policy_id: str | None = None,
     settle_locked: bool = False,
+    reserved_window: datetime | None = None,
 ) -> PoolSnapshot:
     """Debit an isolated pool. The solve reserve is reserved for valid locked quotes."""
     points = _points(amount)
@@ -143,11 +162,22 @@ async def debit_pool(
     before, now = await _get_pool(conn, pool_id, for_update=True)
     refilled = refill(before, now)
     balance = refilled.available_balance - points
-    floor = -refilled.overdraft_limit if settle_locked and pool_id == "solve_pool" else ZERO
+    reserved = refilled.reserved
+    if reserved_window is not None:
+        if pool_id != "compute_pool":
+            raise ValueError("Only compute claims can consume window reservations")
+        _points(points, CREDIT_UNIT)
+        if points > reserved or not await conn.fetchval("""
+            UPDATE pm_points.compute_windows SET reserved=reserved-$2
+            WHERE window_start=$1 AND reserved >= $2 RETURNING true
+        """, reserved_window, points):
+            raise InsufficientFunds(pool_id)
+        reserved -= points
+    floor = -refilled.overdraft_limit if settle_locked and pool_id == "solve_pool" else reserved
     if points and balance < floor:
         raise InsufficientFunds(pool_id)
     return await _save_pool(
-        conn, before, refilled, replace(refilled, available_balance=balance),
+        conn, before, refilled, replace(refilled, available_balance=balance, reserved=reserved),
         "CLAIM_DISBURSE", now, ref_claim_id, policy_id,
     )
 
@@ -167,7 +197,7 @@ async def adjust_pool(
     before, now = await _get_pool(conn, pool_id, for_update=True)
     refilled = refill(before, now)
     balance = min(refilled.max_capacity, refilled.available_balance + points)
-    if points < ZERO and balance < ZERO:
+    if points < ZERO and balance < refilled.reserved:
         raise InsufficientFunds(pool_id)
     after = replace(
         refilled,

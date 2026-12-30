@@ -107,3 +107,15 @@ async def test_shadow_is_durable_isolated_and_idempotent():
                 await transaction.rollback()
     finally:
         await pool.close()
+
+
+def test_self_solve_uses_case_insensitive_host_members_on_both_sides():
+    scores = evaluate_batch("boost_dynamic_v1", [
+        {"parent_author": "alice", "member_login": "alice"},
+        {"parent_author": "alice:prover-1", "member_login": "alice"},
+        {"parent_author": "ALIce:prover-1", "member_login": "Alice:prover-2"},
+        {"parent_author": "alice", "user_id": "ALICE:prover-2"},
+        {"parent_author": "alice:prover-1", "member_login": "bob:prover-1"},
+        {"parent_author": ":prover-1", "member_login": ":prover-2"},
+    ], 1.5)
+    assert scores == [Decimal("5.08")] * 4 + [Decimal("8.24")] * 2

@@ -118,9 +118,9 @@ def legacy_contributions(nodes: Sequence[Feature]) -> dict[str, float]:
 
 
 def _same_author(feature: Feature) -> bool:
-    author = canonical(feature.get("parent_author"))
+    author = canonical(_host_member(feature.get("parent_author")))
     return feature.get("self_decomposed") is True or bool(author and author in {
-        canonical(feature.get("member_login")), canonical(feature.get("user_id")),
+        canonical(_host_member(feature.get("member_login"))), canonical(_host_member(feature.get("user_id"))),
     })
 
 

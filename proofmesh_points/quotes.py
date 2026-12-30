@@ -12,7 +12,9 @@ from uuid import uuid4
 
 import asyncpg
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator,
+)
 
 from .events import emit
 from .experiments import Pricing, load_config, price_batch, record_batch
@@ -57,6 +59,35 @@ PUBLIC_HIGHLIGHTS = [
 ]
 
 
+def proof_key(task: str, node: str, *, decomposition: bool = False, supplied: str | None = None) -> str:
+    """Keep simple durable keys unchanged. Frame colon-bearing IDs by UTF-8 byte length."""
+    if any(not isinstance(part, str) or not part or len(part) > 512 or part.strip() != part
+           for part in (task, node)):
+        raise ValueError("Invalid task or node ID")
+    prefix = "decomp" if decomposition else "node"
+    legacy = f"{prefix}:{task}:{node}"
+    key = f"{prefix}2:{len(task.encode())}:{task}{node}" if ":" in task or ":" in node else legacy
+    # Hosts may still supply a concatenated label alongside both authoritative
+    # IDs. Only the canonical key may reach the cache, quote tables or ledger.
+    if supplied is not None and supplied not in (key, legacy):
+        raise ValueError("Target key does not match IDs")
+    return check_target_key(key)
+
+
+def parse_proof_key(key: str) -> tuple[str, str]:
+    prefix, _, body = key.partition(":")
+    first, _, rest = body.partition(":")
+    if prefix in {"node2", "decomp2"}:
+        size = int(first)
+        data = rest.encode()
+        task, node = data[:size].decode(), data[size:].decode()
+    else:
+        task, node = first, rest
+    if key != proof_key(task, node, decomposition=prefix in {"decomp", "decomp2"}):
+        raise ValueError("Invalid or ambiguous proof key")
+    return task, node
+
+
 class QuoteTarget(BaseModel):
     model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
@@ -72,6 +103,28 @@ class QuoteTarget(BaseModel):
     worker_cores: int | None = Field(default=None, ge=1)
     estimated_healthy_workers: int = Field(default=1, ge=1)
     lease_confirmed: bool = False
+
+    @model_validator(mode="after")
+    def validate_identity(self):
+        if self.target_type == "verifier_uptime_30m":
+            if not self.target_key.startswith("uptime:"):
+                raise ValueError("Invalid uptime key")
+            return self
+        decomposition = self.target_key.startswith(("decomp:", "decomp2:"))
+        if self.target_type == "decomposition" and not decomposition:
+            raise ValueError("Invalid decomposition key")
+        if decomposition:
+            self.target_type = "decomposition"
+        if self.task_id is not None and self.node_id is not None:
+            self.target_key = proof_key(
+                self.task_id, self.node_id, decomposition=decomposition, supplied=self.target_key,
+            )
+        else:
+            task, node = parse_proof_key(self.target_key)
+            if self.task_id not in (None, task) or self.node_id not in (None, node):
+                raise ValueError("Target key does not match IDs")
+            self.task_id, self.node_id = task, node
+        return self
 
 
 class QuoteRequest(BaseModel):
@@ -315,7 +368,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 for key in pending:
                     target = targets[key]
                     data = target.model_dump(exclude_none=True, exclude_defaults=True)
-                    if target.target_type == "decomposition" or key.startswith("decomp:"):
+                    if target.target_type == "decomposition":
                         data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED")
                     target_data.append(data)
                 feature_args = {
@@ -327,7 +380,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 prices = await price_batch(conn, target_data, query.user_id, **feature_args)
                 if any(targets[key].target_type == "verifier_uptime_30m" for key in pending):
                     compute = await read_pool(conn, "compute_pool")
-                    budget = min(compute.refill_per_hour / 2, compute.available_balance)
+                    budget = min(compute.refill_per_hour / 2, compute.spendable_balance)
                     for index, key in enumerate(pending):
                         target = targets[key]
                         if target.target_type == "verifier_uptime_30m":
@@ -475,23 +528,14 @@ async def get_quotes(
         not key or len(key.encode("utf-8")) > TARGET_KEY_MAX_BYTES or "\x00" in key for key in keys
     ):
         raise HTTPException(422, f"Provide up to {MAX_TARGETS} nonempty target_keys")
-    targets = []
-    for key in keys:
-        prefix, _, identifier = key.partition(":")
-        task_id, _, node_id = identifier.partition(":")
-        # The short form lacks an authoritative task/node split when identifiers
-        # themselves include colons. Always use the supplied composite key.
-        has_unambiguous_ids = (
-            prefix in {"node", "decomp"} and identifier.count(":") == 1
-            and 0 < len(task_id) <= 512 and 0 < len(node_id) <= 512
-        )
-        targets.append(QuoteTarget(
-            target_key=key,
-            target_type={"uptime": "verifier_uptime_30m", "decomp": "decomposition"}.get(
-                prefix, "proof_node"
-            ),
-            task_id=task_id if has_unambiguous_ids else None,
-            node_id=node_id if has_unambiguous_ids else None,
-        ))
+    try:
+        targets = [
+            QuoteTarget(target_key=key, target_type=(
+                "verifier_uptime_30m" if key.startswith("uptime:") else "proof_node"
+            ))
+            for key in keys
+        ]
+    except ValidationError:
+        raise HTTPException(422, "invalid_request") from None
     return await load_quotes(request.app.state.pool, request.app.state.quote_cache,
                              QuoteRequest(user_id=user_id, targets=targets))

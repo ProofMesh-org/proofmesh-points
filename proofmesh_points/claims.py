@@ -8,12 +8,12 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
 
 from .events import emit
 from .experiments import Pricing, load_config, price_batch, record_evaluations
-from .pools import InsufficientFunds, debit_pool, read_pool, record_credit
-from .quotes import TargetKey, lock_quote_user, outstanding_experiment_delta
+from .pools import InsufficientFunds, debit_pool, read_pool, record_credit, reserve_compute
+from .quotes import TargetKey, lock_quote_user, outstanding_experiment_delta, proof_key
 from .strategies import repeated_template
 
 router = APIRouter()
@@ -30,6 +30,16 @@ class Claim(BaseModel):
     target_key: TargetKey
     difficulty: Literal["chore", "normal", "hard"] = "normal"
     evidence: dict[str, Any]
+
+    @field_validator("evidence")
+    @classmethod
+    def validate_ids(cls, evidence):
+        # The replay check casts the request to jsonb before adjudication.
+        for name in ("task_id", "node_id", "source_leaf"):
+            value = evidence.get(name)
+            if isinstance(value, str) and "\x00" in value:
+                raise ValueError("Invalid identifier")
+        return evidence
 
 
 class WorkerReceipt(BaseModel):
@@ -59,12 +69,21 @@ class WindowReceipt(BaseModel):
     workers: list[WorkerReceipt] = Field(min_length=1, max_length=2000)
 
 
-def compute_share(budget: Decimal, worker: WorkerReceipt, roster: list[WorkerReceipt]) -> Decimal:
+def compute_shares(budget: Decimal, roster: list[WorkerReceipt]) -> dict[str, Decimal]:
     eligible = [receipt for receipt in roster if receipt.rejection() is None]
     weight = sum((receipt.verified_jobs_weighted for receipt in eligible), ZERO)
+    if not eligible:
+        return {}
     standby = budget * Decimal("0.30") / len(eligible)
-    work = budget * Decimal("0.70") * worker.verified_jobs_weighted / weight if weight else ZERO
-    return (standby + work).quantize(CENT, rounding=ROUND_DOWN)
+    shares = {}
+    for worker in eligible:
+        work = budget * Decimal("0.70") * worker.verified_jobs_weighted / weight if weight else ZERO
+        shares[worker.worker_id] = (standby + work).quantize(CENT, rounding=ROUND_DOWN)
+    return shares
+
+
+def compute_share(budget: Decimal, worker: WorkerReceipt, roster: list[WorkerReceipt]) -> Decimal:
+    return compute_shares(budget, roster).get(worker.worker_id, ZERO)
 
 
 async def lock_name(conn, namespace: str, value: str) -> None:
@@ -73,57 +92,70 @@ async def lock_name(conn, namespace: str, value: str) -> None:
     }[namespace])
 
 
-async def read_compute(conn, claim: Claim):
+async def read_compute(conn, claim: Claim) -> str | tuple[str, Pricing, datetime | None]:
     try:
         window = WindowReceipt.model_validate(claim.evidence)
     except ValidationError:
-        return "REJECTED_INVALID_WINDOW_RECEIPT", None, None
+        return "REJECTED_INVALID_WINDOW_RECEIPT"
     start = window.window_start
     if start.tzinfo is None:
-        return "REJECTED_INVALID_WINDOW_RECEIPT", None, None
+        return "REJECTED_INVALID_WINDOW_RECEIPT"
     start = start.astimezone(timezone.utc)
     now = await conn.fetchval("SELECT clock_timestamp()")
     if start.minute not in (0, 30) or start.second or start.microsecond or start + timedelta(minutes=30) > now:
-        return "REJECTED_INVALID_WINDOW_RECEIPT", None, None
+        return "REJECTED_INVALID_WINDOW_RECEIPT"
     workers = {worker.worker_id: worker for worker in window.workers}
     worker = workers.get(window.worker_id)
     if (len(workers) != len(window.workers) or worker is None or worker.user_id != claim.user_id
             or worker.member_login not in (None, claim.member_login)):
-        return "REJECTED_INVALID_WINDOW_RECEIPT", None, None
+        return "REJECTED_INVALID_WINDOW_RECEIPT"
     canonical = f"uptime:{worker.worker_id}:{start.isoformat()}"
     await lock_name(conn, "window", start.isoformat())
     roster = [workers[name].model_dump(mode="json") for name in sorted(workers)]
     window_row = await conn.fetchrow(
-        "SELECT roster::text, budget FROM pm_points.compute_windows WHERE window_start=$1", start
+        "SELECT roster::text, budget, reserved FROM pm_points.compute_windows WHERE window_start=$1", start
     )
     if window_row and json.loads(window_row["roster"]) != roster:
-        return "REJECTED_WINDOW_ROSTER_MISMATCH", None, None
+        return "REJECTED_WINDOW_ROSTER_MISMATCH"
     rejection = worker.rejection()
     if rejection:
-        return rejection, None, None
+        return rejection
     if window_row:
-        budget = window_row["budget"]
+        share = compute_share(window_row["budget"], worker, window.workers)
+        # Pre-migration windows have no hold. Pay those from free funds only.
+        reserved_window = start if window_row["reserved"] else None
     else:
-        pool = await read_pool(conn, "compute_pool")
-        budget = min(pool.refill_per_hour / 2, pool.available_balance).quantize(CENT, rounding=ROUND_DOWN)
+        pool = await read_pool(conn, "compute_pool", for_update=True)
+        limit = pool.refill_per_hour / 2
+        budget = min(limit, pool.spendable_balance).quantize(CENT, rounding=ROUND_DOWN)
+        shares = compute_shares(budget, window.workers)
+        reserved = sum(shares.values(), ZERO)
+        if not budget or (not reserved and pool.spendable_balance < limit):
+            # Don't freeze an empty window while another window holds the funds.
+            raise HTTPException(503, "Compute window awaits pool replenishment")
+        await reserve_compute(conn, reserved)
         await conn.execute(
-            "INSERT INTO pm_points.compute_windows(window_start, roster, budget) VALUES ($1,$2::jsonb,$3)",
-            start, json.dumps(roster), budget,
+            """INSERT INTO pm_points.compute_windows(window_start, roster, budget, reserved)
+               VALUES ($1,$2::jsonb,$3,$4)""",
+            start, json.dumps(roster), budget, reserved,
         )
-    pricing = Pricing(score=compute_share(budget, worker, list(workers.values())), baseline_score=ZERO,
-                      experiment_delta=ZERO, policy="verifier_slice_v1", epoch="verifier_slice_v1")
-    return None, canonical, pricing
+        share = shares[worker.worker_id]
+        reserved_window = start
+    pricing = Pricing(score=share, baseline_score=ZERO, experiment_delta=ZERO,
+                      policy="verifier_slice_v1", epoch="verifier_slice_v1")
+    return canonical, pricing, reserved_window
 
 
 def proof_target(claim: Claim) -> dict | None:
     evidence = claim.evidence
     task, node = evidence.get("task_id"), evidence.get("node_id")
-    if not isinstance(task, str) or not task or not isinstance(node, str) or not node:
-        return None
-    permitted_keys = {f"node:{task}:{node}"}
-    if claim.claim_type == "DECOMP_ACCEPTED":
-        permitted_keys.add(f"decomp:{task}:{node}")
-    if claim.target_key not in permitted_keys:
+    try:
+        if claim.claim_type == "DECOMP_ACCEPTED" and claim.target_key.startswith(("decomp:", "decomp2:")):
+            proof_key(task, node, decomposition=True, supplied=claim.target_key)
+            canonical = proof_key(task, node)
+        else:
+            canonical = proof_key(task, node, supplied=claim.target_key)
+    except ValueError:
         return None
     expected = "VERIFIED" if claim.claim_type == "PROOF_SOLVED" else "ACCEPTED"
     if evidence.get("verifier_verdict") != expected:
@@ -146,7 +178,7 @@ def proof_target(claim: Claim) -> dict | None:
         ) if key in evidence},
         "same_template": evidence.get("same_template") is True or repeated_template(siblings or []),
         "source_leaf": source,
-        "target_type": "proof_node", "target_key": f"node:{task}:{node}", "claim_type": claim.claim_type,
+        "target_type": "proof_node", "target_key": canonical, "claim_type": claim.claim_type,
         "task_id": task, "node_id": node, "difficulty": claim.difficulty,
     }
 
@@ -171,11 +203,13 @@ async def adjudicate(conn, claim: Claim):
     historical = False
     config = None
     target = None
+    reserved_window = None
     if compute:
-        rejected, canonical, pricing = await read_compute(conn, claim)
-        if rejected:
-            response["decision_code"] = rejected
+        result = await read_compute(conn, claim)
+        if isinstance(result, str):
+            response["decision_code"] = result
             return response, pool_id, False
+        canonical, pricing, reserved_window = result
     else:
         target = proof_target(claim)
         if target is None:
@@ -197,15 +231,34 @@ async def adjudicate(conn, claim: Claim):
         "SELECT EXISTS(SELECT 1 FROM pm_points.credit_ledger WHERE target_key=$1 AND claim_type=$2)",
         canonical, claim.claim_type,
     )
+    if not duplicate and canonical.startswith("node2:"):
+        # An old ledger label alone cannot identify the pair. Only the original
+        # receipt can establish that this specific contribution was paid.
+        task, node = target["task_id"], target["node_id"]
+        duplicate = await conn.fetchval("""
+            SELECT EXISTS(
+                SELECT 1 FROM pm_points.credit_ledger c
+                JOIN pm_points.claim_decisions d USING (idempotency_key)
+                WHERE c.target_key=$1 AND c.claim_type=$2
+                  AND d.request_payload #>> '{evidence,task_id}' = $3
+                  AND d.request_payload #>> '{evidence,node_id}' = $4
+            )
+        """, f"node:{task}:{node}", claim.claim_type, task, node)
     if duplicate:
         response["decision_code"] = "REJECTED_TARGET_ALREADY_SETTLED"
         return response, pool_id, False
 
     theta = 1.0
     if not compute:
-        quote_target = canonical if claim.claim_type == "PROOF_SOLVED" else "decomp:" + canonical[5:]
+        quote_target = canonical
         if target["source_leaf"]:
             quote_target = None
+        elif claim.claim_type == "DECOMP_ACCEPTED":
+            try:
+                quote_target = proof_key(target["task_id"], target["node_id"], decomposition=True)
+            except ValueError:
+                # A node label at the byte limit may not fit the longer decomp prefix.
+                return response, pool_id, False
         receipt_time = claim.evidence.get("settled_at")
         settled_at = None
         if receipt_time is not None:
@@ -277,7 +330,8 @@ async def adjudicate(conn, claim: Claim):
                 return response, pool_id, circuit_open
             if awarded > delta:
                 await debit_pool(conn, pool_id, awarded - delta, ref_claim_id=ledger_id,
-                                 policy_id=pricing.policy, settle_locked=quote is not None)
+                                 policy_id=pricing.policy, settle_locked=quote is not None,
+                                 reserved_window=reserved_window)
             member = await record_credit(
                 conn, ledger_id=ledger_id, idempotency_key=claim.idempotency_key, user_id=claim.user_id,
                 member_login=claim.member_login, pool_id=pool_id, claim_type=claim.claim_type,
@@ -299,6 +353,8 @@ async def adjudicate(conn, claim: Claim):
                     member_login=claim.member_login, theta=theta, config=config, awarded_score=awarded,
                 )
     except InsufficientFunds:
+        if compute:
+            raise HTTPException(503, "Compute share awaits pool replenishment")
         if quote:
             if circuit_open:
                 emit("points.experiment.circuit_breaker", pool_id="experiment_pool",

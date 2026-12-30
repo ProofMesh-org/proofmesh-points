@@ -216,3 +216,25 @@ async def test_invalid_batch_is_rejected_without_echoing_input():
                                     headers={"content-type": "application/json"})
             assert res.status_code == 422
             assert res.json() == {"detail": "invalid_request"}
+
+
+def test_proof_keys_preserve_simple_ids_and_frame_utf8_without_aliases():
+    assert quotes.proof_key("a", "b%3Ac") == "node:a:b%3Ac"
+    for task, node in [("a:b", "c"), ("a", "b:c"), ("Ω:", "尾"), (":", ":")]:
+        key = quotes.proof_key(task, node)
+        assert quotes.parse_proof_key(key) == (task, node)
+    assert quotes.proof_key("Ω:", "尾") == "node2:3:Ω:尾"
+
+
+async def test_quote_intake_rejects_ambiguous_malformed_and_mismatched_keys():
+    async with make_client(None) as client:
+        for key in ("node:a:b:c", "decomp:a:b:c", "node2:1:Ω:c", "node2:01:ab:c", "node::x"):
+            reply = await client.get("/v1/quotes", params={"user_id": "alice", "target_keys": key})
+            assert reply.status_code == 422
+            reply = await client.post("/v1/quotes", json={"user_id": "alice", "targets": [{"target_key": key}]})
+            assert reply.status_code == 422
+        for key in ("node:a:c", "node2:1:ab:c", "node2:3:a:bz"):
+            reply = await client.post("/v1/quotes", json={
+                "user_id": "alice", "targets": [{"target_key": key, "task_id": "a:b", "node_id": "c"}],
+            })
+            assert reply.status_code == 422
