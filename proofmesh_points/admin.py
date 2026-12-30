@@ -7,22 +7,27 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .experiments import experiment_summary, validate_experiments
-from .pools import adjust_pool, read_pool
+from .experiments import DEFAULT_SERIES_LIMIT, MAX_SERIES_LIMIT, experiment_summary, validate_experiments
+from .pools import AdjustmentConflict, admin_adjustment, read_pool
 from .quotes import active_quote_exposure
+from .strategies import POLICIES
 
 router = APIRouter(prefix="/admin/v1")
 PoolId = Literal["solve_pool", "compute_pool", "experiment_pool"]
 PolicyMode = Literal["legacy_v1", "boost_dynamic_v1", "hybrid_blend"]
 POOL_IDS = ("experiment_pool", "solve_pool", "compute_pool")
+DASHBOARD_RESPONSE_LIMIT = 4 * 1024 * 1024
 
 
 class PoolAdjustment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     pool_id: PoolId
+    idempotency_key: str | None = Field(default=None, max_length=256, pattern=r"^[^\x00\s][^\x00]*$")
     delta: Decimal = Field(default=Decimal(0), max_digits=18, decimal_places=4)
     refill_per_hour: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
 
@@ -30,6 +35,7 @@ class PoolAdjustment(BaseModel):
 class PolicyPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    expected_policy_epoch: str | None = None
     active_mode: PolicyMode | None = None
     shadow_policies: list[PolicyMode] | None = None
     cohorts: list[dict] | None = None
@@ -87,22 +93,29 @@ async def pool_ledger(request: Request, pool_id: PoolId, limit: int = Query(100,
         return {"pool_id": pool_id, "entries": entries, "history": history}
 
 
-async def experiments(conn):
-    row = await conn.fetchrow(
-        """SELECT active_mode, policy_epoch, shadow_policies::text, cohorts::text, task_slices::text
-           FROM pm_points.policy_settings WHERE singleton"""
-    )
+async def policy_settings(conn, *, for_update=False):
+    query = """SELECT active_mode, policy_epoch, shadow_policies::text, cohorts::text, task_slices::text
+               FROM pm_points.policy_settings WHERE singleton"""
+    row = await conn.fetchrow(query + (" FOR UPDATE" if for_update else ""))
     return {
         "active_mode": row["active_mode"], "policy_epoch": row["policy_epoch"],
         **{key: json.loads(row[key]) for key in ("shadow_policies", "cohorts", "task_slices")},
-        **await experiment_summary(conn),
     }
 
 
+def _bounded_response(payload):
+    # Policy JSON can contain arbitrary strings. Serialize inside the write
+    # transaction so even an oversized configuration cannot commit and then fail.
+    response = JSONResponse(payload)
+    if len(response.body) >= DASHBOARD_RESPONSE_LIMIT:
+        raise HTTPException(status_code=413, detail="Policy response exceeds Dashboard limit")
+    return response
+
+
 @router.get("/experiments")
-async def get_experiments(request: Request):
+async def get_experiments(request: Request, limit: int = Query(DEFAULT_SERIES_LIMIT, ge=1, le=MAX_SERIES_LIMIT)):
     async with request.app.state.pool.acquire() as conn:
-        return await experiments(conn)
+        return _bounded_response({**await policy_settings(conn), **await experiment_summary(conn, limit=limit)})
 
 
 @router.post("/policy")
@@ -112,32 +125,39 @@ async def update_policy(request: Request, patch: PolicyPatch):
         raise HTTPException(status_code=422, detail="Duplicate pool adjustment")
     try:
         async with request.app.state.pool.acquire() as conn, conn.transaction():
-            await conn.execute("SELECT 1 FROM pm_points.policy_settings WHERE singleton FOR UPDATE")
-            row = await conn.fetchrow(
-                """SELECT active_mode, policy_epoch, shadow_policies::text, cohorts::text, task_slices::text
-                   FROM pm_points.policy_settings WHERE singleton"""
-            )
+            row = await policy_settings(conn, for_update=True)
+            epoch = row["policy_epoch"]
+            if patch.expected_policy_epoch is not None and patch.expected_policy_epoch != epoch:
+                raise HTTPException(status_code=409, detail={"policy_epoch": epoch, "error": "stale_policy_epoch"})
             active_mode = patch.active_mode or row["active_mode"]
             fields = {}
             changed = active_mode != row["active_mode"]
             for key in ("shadow_policies", "cohorts", "task_slices"):
-                current = json.loads(row[key])
+                current = row[key]
                 proposed = getattr(patch, key)
                 fields[key] = current if proposed is None else proposed
                 changed |= fields[key] != current
             validate_experiments(**fields)
             if changed:
+                epoch = f"epoch_{uuid4().hex}"
                 await conn.execute(
                     """UPDATE pm_points.policy_settings
                        SET active_mode=$1,policy_epoch=$2,shadow_policies=$3::jsonb,
                            cohorts=$4::jsonb,task_slices=$5::jsonb,updated_at=clock_timestamp()
                        WHERE singleton""",
-                    active_mode, f"epoch_{uuid4().hex}", json.dumps(fields["shadow_policies"]),
+                    active_mode, epoch, json.dumps(fields["shadow_policies"]),
                     json.dumps(fields["cohorts"]), json.dumps(fields["task_slices"]),
                 )
+            receipts = []
             for pool_id in POOL_IDS:
                 if change := adjustments.get(pool_id):
-                    await adjust_pool(conn, pool_id, delta=change.delta, refill_per_hour=change.refill_per_hour)
-            return await experiments(conn)
+                    receipts.append(await admin_adjustment(conn, **change.model_dump()))
+            return _bounded_response({
+                "active_mode": active_mode, "policy_epoch": epoch, **fields,
+                "pool_adjustments": jsonable_encoder(receipts), "available_policies": sorted(POLICIES),
+                "series": [], "metrics": {},
+            })
+    except AdjustmentConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

@@ -113,10 +113,10 @@ def _points(value, unit: Decimal = POOL_UNIT) -> Decimal:
 
 
 async def _log_pool_change(conn, snapshot, delta, reason_kind, now, ref_claim_id=None, policy_id=None):
-    await conn.execute("""
+    return await conn.fetchval("""
         INSERT INTO pm_points.pool_ledger
         (pool_id, delta, balance_after, thermostat_coeff, reason_kind, ref_claim_id, policy_id, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING entry_id
     """, snapshot.pool_id, delta, snapshot.available_balance, snapshot.thermostat_coeff,
         reason_kind, ref_claim_id, policy_id, now)
 
@@ -133,14 +133,14 @@ async def _save_pool(conn, before, refilled, after, reason_kind, now, ref_claim_
     refill_delta = refilled.available_balance - before.available_balance
     if refill_delta:
         await _log_pool_change(conn, refilled, refill_delta, "STREAM_REFILL", now)
-    await _log_pool_change(
+    entry_id = await _log_pool_change(
         conn, after, after.available_balance - refilled.available_balance, reason_kind, now,
         ref_claim_id, policy_id,
     )
     if capped.available_balance < after.available_balance:
         await _log_pool_change(conn, capped, capped.available_balance - after.available_balance,
                                "CAPACITY_OVERFLOW", now, ref_claim_id, policy_id)
-    return replace(capped, updated_at=now)
+    return replace(capped, updated_at=now), entry_id
 
 
 async def refund_pool(conn: asyncpg.Connection, pool_id: str, amount: Decimal, *,
@@ -198,10 +198,11 @@ async def debit_pool(
     floor = -refilled.overdraft_limit if settle_locked and pool_id == "solve_pool" else reserved
     if points and balance < floor:
         raise InsufficientFunds(pool_id)
-    return await _save_pool(
+    saved, _ = await _save_pool(
         conn, before, refilled, replace(refilled, available_balance=balance, reserved=reserved),
         "CLAIM_DISBURSE", now, ref_claim_id, policy_id,
     )
+    return saved
 
 
 async def adjust_pool(
@@ -212,6 +213,11 @@ async def adjust_pool(
     refill_per_hour=None,
 ) -> PoolSnapshot:
     """Manually adjust water level or drip rate and audit the effective change."""
+    saved, _ = await _adjust_pool(conn, pool_id, delta, refill_per_hour, None)
+    return saved
+
+
+async def _adjust_pool(conn, pool_id, delta, refill_per_hour, idempotency_key):
     points = _points(delta)
     rate = _points(refill_per_hour) if refill_per_hour is not None else None
     if rate is not None and rate < ZERO:
@@ -227,7 +233,44 @@ async def adjust_pool(
         refill_per_hour=rate if rate is not None else refilled.refill_per_hour,
         last_refilled_at=max(now, refilled.last_refilled_at) if rate is not None else refilled.last_refilled_at,
     )
-    return await _save_pool(conn, before, refilled, after, "ADMIN_ADJUST", now)
+    saved, entry_id = await _save_pool(conn, before, refilled, after, "ADMIN_ADJUST", now)
+    if idempotency_key is not None:
+        await conn.execute("""
+            INSERT INTO pm_points.admin_adjustments
+                (idempotency_key, entry_id, requested_delta, requested_refill_per_hour, refill_per_hour_after)
+            VALUES ($1,$2,$3,$4,$5)
+        """, idempotency_key, entry_id, points, rate, saved.refill_per_hour)
+    return saved, {
+        "idempotency_key": idempotency_key, "entry_id": entry_id, "pool_id": pool_id,
+        "requested_delta": points, "requested_refill_per_hour": rate,
+        "delta": balance - refilled.available_balance, "balance_after": saved.available_balance,
+        "refill_per_hour_after": saved.refill_per_hour, "created_at": saved.updated_at,
+    }
+
+
+class AdjustmentConflict(Exception):
+    """The key already identifies a different pool change."""
+
+
+async def admin_adjustment(conn, pool_id, *, delta, refill_per_hour, idempotency_key):
+    """Return a stable receipt. The caller holds the singleton policy lock across the batch."""
+    _require_transaction(conn)
+    if idempotency_key is not None:
+        previous = await conn.fetchrow("""
+            SELECT a.idempotency_key, a.entry_id, l.pool_id, a.requested_delta,
+                   a.requested_refill_per_hour, l.delta, l.balance_after, a.refill_per_hour_after, l.created_at
+            FROM pm_points.admin_adjustments a JOIN pm_points.pool_ledger l USING (entry_id)
+            WHERE a.idempotency_key=$1
+        """, idempotency_key)
+        if previous:
+            if (previous["pool_id"], previous["requested_delta"], previous["requested_refill_per_hour"]) != (
+                pool_id, delta, refill_per_hour
+            ):
+                raise AdjustmentConflict("Idempotency key already used for a different adjustment")
+            return dict(previous)
+
+    _, receipt = await _adjust_pool(conn, pool_id, delta, refill_per_hour, idempotency_key)
+    return receipt
 
 
 async def record_credit(

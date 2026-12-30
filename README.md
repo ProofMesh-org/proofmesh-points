@@ -66,6 +66,18 @@ Telemetry is best effort. Each process sends events to a daemon writer through a
 }
 ```
 
+For concurrent edits, send only changed fields and include the `policy_epoch` read from `GET /admin/v1/experiments` as `expected_policy_epoch`. A stale epoch returns 409 with the current `detail.policy_epoch` and rolls back the entire request. Refresh and review the changes before resubmitting. Omitting the epoch keeps unconditional patch behavior. Only a changed policy advances the epoch.
+
+Use the same endpoint to adjust pools. Generate a distinct `idempotency_key` per adjustment and reuse it on retries, including after a timeout.
+
+```json
+{"pool_adjustments":[{"pool_id":"solve_pool","delta":50,"idempotency_key":"top-up-20261230-01"}]}
+```
+
+Each key identifies one pool, requested delta and optional refill rate. Reuse with different values returns 409. The original `pool_adjustments` receipt includes the ledger entry ID, requested and effective deltas, balance and refill rate after the adjustment. Unkeyed adjustments apply on every request. Keys cover individual adjustments only. The epoch check runs first, and the response reports the current policy.
+
+The write response keeps policy fields and returns empty `series` and `metrics`. Read comparisons with `GET /admin/v1/experiments?limit=500` (1–2,000 points per policy, default 500). Larger seven-day series are split into chronological groups of roughly equal sample counts. Each point sums the group's awards and shows its closing timestamp, cumulative score and virtual balance. Metrics cover all seven days regardless of the limit. Responses must fit below the Dashboard's 4 MiB cap. An oversized policy response returns 413 before commit.
+
 The default dynamic policy uses vectorized NumPy scoring. To supply trained multipliers, install the `lightgbm` extra and set `POINTS_LIGHTGBM_MODEL` to a trusted local model compatible with the feature order in `strategies.py`. No trained weights are bundled.
 
 ```sh

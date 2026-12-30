@@ -1,7 +1,6 @@
 import asyncio
 import errno
 import json
-import os
 import sys
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -17,19 +16,6 @@ from proofmesh_points.claims import Reversal
 from proofmesh_points.events import emit, flush
 from proofmesh_points.leaderboard import extra_leases
 from scripts.verify_staging_invariants import post, proof, quote, scratch_database, service, verify
-
-
-@pytest.fixture
-def dsn():
-    if not (url := os.getenv("POINTS_TEST_DATABASE_URL")):
-        pytest.skip("Requires a PostgreSQL test server with CREATEDB")
-    return url
-
-
-@pytest.fixture
-async def api(dsn):
-    async with scratch_database(dsn) as scratch, service(scratch) as (app, client):
-        yield client, app.state.pool
 
 
 def reversal(key="undo", **reference):

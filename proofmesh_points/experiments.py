@@ -209,36 +209,50 @@ async def record_batch(conn, event_kind, entries, user_id, *, member_login="",
                               score, None, shadow=True)
 
 
-def metrics(samples):
-    """Measure observed progress and healthy capacity, grouped by evaluation policy."""
-    samples = list(samples)
-    total = sum(score for _, score in samples)
-    bottlenecks = []
-    key_progress = drain = healthy_hours = 0.0
-    for features, score in samples:
+@dataclass
+class _Metrics:
+    total: float = 0.0
+    clearance: float = 0.0
+    bottlenecks: int = 0
+    key_progress: int = 0
+    drain: float = 0.0
+    healthy_hours: float = 0.0
+
+    def add(self, features, score):
+        self.total += score
         kind = features.get("claim_type", "PROOF_SOLVED")
         if kind == "VERIFIER_UPTIME_30M":
             if score > 0 and numeric(features.get("env_fault_count")) == 0:
-                healthy_hours += numeric(features.get("healthy_core_hours"), numeric(features.get("cores"), 1) / 2)
-            continue
+                self.healthy_hours += numeric(features.get("healthy_core_hours"), numeric(features.get("cores"), 1) / 2)
+            return
         if not score:
-            continue
+            return
         critical = numeric(features.get("blocked_descendants")) > 0
         if kind == "PROOF_SOLVED" and critical:
-            key_progress += 1
+            self.key_progress += 1
             if numeric(features.get("stalled_hours")) >= 24:
-                bottlenecks.append(numeric(features.get("clearance_hours"),
-                                            numeric(features.get("stalled_hours"))))
+                self.bottlenecks += 1
+                self.clearance += numeric(features.get("clearance_hours"), numeric(features.get("stalled_hours")))
         is_quick = features.get("time_to_solve_seconds") is not None and numeric(features["time_to_solve_seconds"]) <= 180
         if _low_value(features, is_quick):
-            drain += score
-    return {
-        "total_score": total,
-        "stalled_clearance_hours": sum(bottlenecks) / len(bottlenecks) if bottlenecks else None,
-        "key_progress_per_100_points": 100 * key_progress / total if total else 0,
-        "low_value_drain_pct": 100 * drain / total if total else 0,
-        "healthy_compute_core_hours": healthy_hours,
-    }
+            self.drain += score
+
+    def report(self):
+        return {
+            "total_score": self.total,
+            "stalled_clearance_hours": self.clearance / self.bottlenecks if self.bottlenecks else None,
+            "key_progress_per_100_points": 100 * self.key_progress / self.total if self.total else 0,
+            "low_value_drain_pct": 100 * self.drain / self.total if self.total else 0,
+            "healthy_compute_core_hours": self.healthy_hours,
+        }
+
+
+def metrics(samples):
+    """Measure observed progress and healthy capacity, grouped by evaluation policy."""
+    summary = _Metrics()
+    for features, score in samples:
+        summary.add(features, score)
+    return summary.report()
 
 
 def _low_value(features, is_quick):
@@ -258,27 +272,42 @@ def add_retention(by_policy):
         )
 
 
-async def experiment_summary(conn):
-    rows = await conn.fetch("""
-        SELECT occurred_at, policy, awarded_score, virtual_balance, features
+DEFAULT_SERIES_LIMIT = 500
+MAX_SERIES_LIMIT = 2000
+
+
+async def experiment_summary(conn, *, limit=DEFAULT_SERIES_LIMIT):
+    """Stream all seven days for metrics, keeping only bounded per-policy buckets."""
+    if not 1 <= limit <= MAX_SERIES_LIMIT:
+        raise ValueError("Invalid experiment series limit")
+    query = """
+        SELECT occurred_at, policy, awarded_score, virtual_balance, features,
+               ntile($1) OVER (PARTITION BY policy ORDER BY occurred_at, event_key) AS bucket
         FROM pm_points.experiment_evaluations WHERE event_kind = 'claim'
-          AND occurred_at >= now() - INTERVAL '7 days'
-        ORDER BY occurred_at, event_key, policy
-    """)
+          AND occurred_at >= now() - INTERVAL '7 days' AND policy = ANY($2::text[])
+        ORDER BY policy, occurred_at, event_key
+    """
     series = {}
-    totals = {}
-    samples = {}
-    for row in rows:
-        policy = row["policy"]
-        score = float(row["awarded_score"] or 0)
-        totals[policy] = totals.get(policy, 0.0) + score
-        samples.setdefault(policy, []).append((_json_field(row["features"]), score))
-        series.setdefault(policy, []).append({
-            "timestamp": row["occurred_at"].isoformat(), "score": score,
-            "cumulative_score": totals[policy],
-            "virtual_balance": float(row["virtual_balance"]) if row["virtual_balance"] is not None else None,
-        })
-    report = {policy: metrics(sample) for policy, sample in samples.items()}
+    summaries = {}
+    async with conn.transaction():
+        async for row in conn.cursor(query, limit, ["actual", *POLICIES], prefetch=512):
+            policy = row["policy"]
+            if policy not in summaries:
+                summaries[policy] = _Metrics()
+                series[policy] = []
+            score = float(row["awarded_score"] or 0)
+            summary = summaries[policy]
+            summary.add(_json_field(row["features"]), score)
+            # Each bucket shows its total award and closing timestamp and balance.
+            points = series[policy]
+            if row["bucket"] > len(points):
+                points.append({"score": 0.0})
+            point = points[-1]
+            point["score"] += score
+            point["timestamp"] = row["occurred_at"].isoformat()
+            point["cumulative_score"] = summary.total
+            point["virtual_balance"] = float(row["virtual_balance"]) if row["virtual_balance"] is not None else None
+    report = {policy: summary.report() for policy, summary in summaries.items()}
     add_retention(report)
     return {"series": [{"policy": policy, "points": values} for policy, values in series.items()],
             "metrics": report, "available_policies": sorted(POLICIES)}
