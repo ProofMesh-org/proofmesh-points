@@ -138,20 +138,29 @@ def _decomposition(feature: Feature, base: float) -> float:
         and repeated_template(siblings)
     ):
         return 0.0
-    if feature.get("claim_type") == "DECOMP_ACCEPTED" and feature.get("verified_leaf") is False:
-        return 0.0
     depth = int(min(max(numeric(feature.get("ancestor_depth")), 0), 1024))
     solver = _host_member(feature.get("solver_login") or feature.get("solver"))
     author = _host_member(feature.get("member_login") or feature.get("user_id"))
     return ancestor_score(base, depth, feature.get("self_decomposed") is True or bool(solver and solver == author))
 
 
-def legacy_v1(features: Sequence[Feature], _theta: float) -> np.ndarray:
+def has_verified_leaf(feature: Feature) -> bool:
+    return feature.get("verified_leaf") is True and bool(feature.get("source_leaf"))
+
+
+def _base_scores(features: Sequence[Feature], *, allow_early_acceptance: bool) -> np.ndarray:
     base = np.array([DIFFICULTIES.get(f.get("difficulty", "normal"), 6) for f in features], dtype=float)
     for index, feature in enumerate(features):
         if feature.get("claim_type") == "DECOMP_ACCEPTED" or feature.get("target_type") == "decomposition":
-            base[index] = _decomposition(feature, base[index])
+            if allow_early_acceptance or has_verified_leaf(feature):
+                base[index] = _decomposition(feature, base[index])
+            else:
+                base[index] = 0.0
     return base
+
+
+def legacy_v1(features: Sequence[Feature], _theta: float) -> np.ndarray:
+    return _base_scores(features, allow_early_acceptance=False)
 
 
 @lru_cache(maxsize=4)
@@ -195,12 +204,7 @@ def boost_dynamic_v1(features: Sequence[Feature], theta: float) -> np.ndarray:
     ])
     # Unlike the historical policy, the live boost can also reward the
     # acceptance of a valid split before a descendant is proven.
-    bases = legacy_v1(features, theta)
-    for index, feature in enumerate(features):
-        if feature.get("claim_type") == "DECOMP_ACCEPTED" and feature.get("verified_leaf") is False:
-            bases[index] = _decomposition(
-                {**feature, "verified_leaf": True}, DIFFICULTIES.get(feature.get("difficulty"), 6)
-            )
+    bases = _base_scores(features, allow_early_acceptance=True)
     return np.clip(bases * _boost_multiplier(matrix)
                    * min(max(numeric(theta, 1), 0.4), 1.5), 0, SCORE_LIMIT)
 

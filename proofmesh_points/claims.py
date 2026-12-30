@@ -14,7 +14,7 @@ from .events import emit
 from .experiments import Pricing, load_config, price_batch, record_evaluations
 from .pools import InsufficientFunds, debit_pool, read_pool, record_credit, refund_pool, reserve_compute
 from .quotes import TargetKey, lock_quote_user, outstanding_experiment_delta, proof_key
-from .strategies import repeated_template
+from .strategies import has_verified_leaf, repeated_template
 
 router = APIRouter()
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
@@ -325,6 +325,13 @@ async def adjudicate(conn, claim: Claim):
             pricing, = await price_batch(conn, [target], claim.user_id,
                                          member_login=claim.member_login,
                                          theta=theta, config=config)
+
+        # Older legacy locks priced acceptance as a descendant share. Only
+        # a validated source leaf can earn that share, even after a mode switch.
+        if (claim.claim_type == "DECOMP_ACCEPTED" and pricing.policy == "legacy_v1"
+                and not has_verified_leaf(claim.evidence)):
+            response["decision_code"] = "REJECTED_ZERO_AWARD"
+            return response, pool_id, False
 
     ledger_id = f"led_{uuid4().hex}"
     awarded = pricing.score.quantize(CENT)

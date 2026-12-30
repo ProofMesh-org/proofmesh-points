@@ -102,6 +102,80 @@ async def test_migrate_004_with_live_credit_then_reverse(dsn, tmp_path, monkeypa
                 """)
 
 
+def decomposition(key, **evidence):
+    return {
+        "idempotency_key": key, "user_id": "alice", "member_login": "alice",
+        "target_key": "node:t:n", "claim_type": "DECOMP_ACCEPTED",
+        "evidence": {
+            "task_id": "t", "node_id": "n", "verifier_verdict": "ACCEPTED",
+            "sibling_statements": ["left", "right"], "verified_leaf": False, **evidence,
+        },
+    }
+
+
+@pytest.mark.parametrize("quote_kind", ["unquoted", "fresh", "post", "preexisting"])
+async def test_legacy_decomposition_pays_only_for_verified_child(api, quote_kind):
+    client, pool = api
+    await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+    if quote_kind == "fresh":
+        response = await client.get("/v1/quotes", params={"user_id": "alice", "target_keys": "decomp:t:n"})
+        assert response.raise_for_status().json()["quotes"][0]["quoted_score"] == 0
+    elif quote_kind == "post":
+        # Extra target fields cannot turn an acceptance lock into a share.
+        result = await post(client, "/v1/quotes", {
+            "user_id": "alice",
+            "targets": [{"target_key": "decomp:t:n", "verified_leaf": True, "source_leaf": "child"}],
+        })
+        assert result["quotes"][0]["quoted_score"] == 0
+    elif quote_kind == "preexisting":
+        await pool.execute("""
+            INSERT INTO pm_points.score_quotes
+                (user_id, target_key, policy_id, policy_epoch, quote_id, quoted_score,
+                 legacy_baseline, locked_at, expires_at)
+            VALUES ('alice', 'decomp:t:n', 'legacy_v1', 'old', 'old-quote', 1.20,
+                    1.20, now() - interval '1 hour', now() + interval '2 hours')
+        """)
+        # The legacy lock still governs acceptance after a policy switch.
+        await post(client, "/admin/v1/policy", {"active_mode": "boost_dynamic_v1"})
+
+    now = await pool.fetchval("SELECT clock_timestamp()")
+    acceptance = decomposition("accept", settled_at=now.timestamp())
+    denied = await post(client, "/v1/claims", acceptance)
+    assert denied["decision_code"] == "REJECTED_ZERO_AWARD"
+    assert not denied["granted"] and denied["awarded_score"] == 0
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.pool_ledger WHERE delta < 0")
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.score_quotes WHERE consumed_at IS NOT NULL")
+
+    if quote_kind == "preexisting":
+        await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+    child = decomposition("share", verified_leaf=True, source_leaf="child", solver_login="bob", ancestor_depth=0)
+    award = await post(client, "/v1/claims", child)
+    assert award["decision_code"] == "GRANTED_REALTIME"
+    assert award["awarded_score"] == award["user_total_score_after"] == 1.20
+    assert await pool.fetchval("""
+        SELECT sum(delta) FROM pm_points.pool_ledger WHERE pool_id='solve_pool' AND delta < 0
+    """) == Decimal("-1.20")
+
+
+@pytest.mark.parametrize("locked", [False, True])
+async def test_boost_decomposition_pays_on_acceptance(api, locked):
+    client, pool = api
+    await post(client, "/admin/v1/policy", {"active_mode": "boost_dynamic_v1"})
+    if locked:
+        result = await post(client, "/v1/quotes", {
+            "user_id": "alice", "targets": [{"target_key": "decomp:t:n"}],
+        })
+        quoted = result["quotes"][0]
+        await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+    award = await post(client, "/v1/claims", decomposition("accept"))
+    assert award["granted"] and award["awarded_score"] > 0
+    if locked:
+        assert award["matched_quote_id"] == quoted["quote_id"]
+        assert award["awarded_score"] == quoted["quoted_score"]
+    assert await pool.fetchval("SELECT legacy_equiv_score FROM pm_points.credit_ledger") == 0
+
+
 async def test_concurrent_split_refund_replay_and_conflicts(api, capsys):
     client, pool = api
     versions = await pool.fetchval("SELECT array_agg(version ORDER BY version) FROM pm_points.schema_migrations")

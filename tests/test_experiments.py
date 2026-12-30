@@ -33,6 +33,19 @@ def test_legacy_contribution_ancestor_shares_skip_templates_and_pruned():
     assert evaluate_batch("legacy_v1", [{"difficulty": x} for x in ("chore", "normal", "hard")], 0.4) == [2, 6, 14]
 
 
+def test_legacy_requires_verified_descendant_while_boost_rewards_acceptance():
+    acceptance = {"claim_type": "DECOMP_ACCEPTED"}
+    features = [
+        acceptance,
+        {**acceptance, "verified_leaf": False},
+        {**acceptance, "verified_leaf": True},
+        {**acceptance, "verified_leaf": True, "source_leaf": "child"},
+    ]
+    assert evaluate_batch("legacy_v1", features, 1) == [0, 0, 0, Decimal("1.20")]
+    boost = evaluate_batch("boost_dynamic_v1", features, 1)
+    assert boost[0] > 0 and boost == [boost[0]] * len(features)
+
+
 def test_boost_and_experiment_routing():
     config = PolicyConfig(
         active_mode="legacy_v1", epoch="test",
