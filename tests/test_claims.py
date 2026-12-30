@@ -10,12 +10,12 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from proofmesh_points import db
 from proofmesh_points.app import create_app
 from proofmesh_points.claims import WorkerReceipt, compute_share
 from proofmesh_points.events import flush
 from proofmesh_points.pools import InsufficientFunds, adjust_pool, debit_pool
 from proofmesh_points.quotes import QuoteCache, proof_key
-from proofmesh_points import db
 
 
 def machine(name, weight=0, faults=0):
@@ -376,18 +376,18 @@ async def test_colon_pairs_have_independent_quotes_and_credits(settlement, decom
         assert award["awarded_score"] == quotes[i]["quoted_score"]
         assert await conn.fetchval("SELECT target_key FROM pm_points.credit_ledger WHERE ledger_id=$1",
                                    award["ledger_event_id"]) == proof_key(task, node)
-        receipt.update(idempotency_key=uuid4().hex, target_key=f"node:a:b:c")
+        receipt.update(idempotency_key=uuid4().hex, target_key="node:a:b:c")
         duplicate = await client.post("/v1/claims", json=receipt)
         assert duplicate.json()["decision_code"] == "REJECTED_TARGET_ALREADY_SETTLED"
 
 
 @pytest.mark.parametrize("user_id,login,author,score", [
-    ("github:123456", "Alice", "alice:prover-1", 5.08),
+    ("github:123456", "Alice", "alice:prover-1", 5.09),
     ("github:123456", "Alice", "GitHub:prover-1", 8.24),
     ("bob:prover-2", "Alice", "BoB:prover-1", 8.24),
     ("github:123456", None, "GitHub:prover-1", 8.24),
     ("OAuth:subject", None, "oauth:prover-1", 8.24),
-    ("ALICE:prover-2", None, "alice:prover-1", 5.08),
+    ("ALICE:prover-2", None, "alice:prover-1", 5.09),
 ])
 async def test_self_solve_discount_for_locked_and_realtime_claims(settlement, user_id, login, author, score):
     client, conn = settlement

@@ -134,4 +134,5 @@ def test_self_solve_uses_case_insensitive_host_members_on_both_sides():
         {"parent_author": "GitHub:prover-1", "user_id": "github:123456"},
         {"parent_author": "oauth:prover-1", "member_login": " ", "user_id": "OAuth:alice"},
     ], 1.5)
-    assert scores == [Decimal("5.08")] * 4 + [Decimal("8.24")] * 5
+    # 6 * (0.82 + 0.19 * 0.5 - 0.35) * 1.5 = 5.085, rounded half up.
+    assert scores == [Decimal("5.09")] * 4 + [Decimal("8.24")] * 5

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from decimal import Decimal, ROUND_HALF_UP
-from functools import lru_cache
 import math
 import os
 import re
+from collections.abc import Callable, Mapping, Sequence
+from decimal import ROUND_HALF_UP, Decimal
+from functools import lru_cache
 
 import numpy as np
 
@@ -29,7 +29,8 @@ def numeric(value: object, default: float = 0.0) -> float:
 
 @lru_cache(maxsize=1024)
 def points(value: float) -> Decimal:
-    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    # Drop binary64 arithmetic noise at half cents (e.g. 2.7449999999999997).
+    return Decimal(format(value, ".15g")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def canonical(value: object) -> str:
