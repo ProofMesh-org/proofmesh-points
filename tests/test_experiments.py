@@ -8,7 +8,7 @@ import pytest
 from proofmesh_points.cli import replay
 from proofmesh_points.db import connect, migrate
 from proofmesh_points.experiments import (
-    PolicyConfig, experiment_summary, load_config, price_features, record_evaluations,
+    PolicyConfig, experiment_summary, load_config, metrics, price_features, record_evaluations,
     validate_experiments,
 )
 from proofmesh_points.strategies import evaluate_batch, legacy_contributions, repeated_template
@@ -85,6 +85,38 @@ def test_replay_reports_policy_budget_and_metrics():
     assert experimental["healthy_compute_core_hours"] == 2
     assert experimental["healthy_compute_retention_pct"] == 0
     assert 0 < experimental["low_value_drain_pct"] < baseline["low_value_drain_pct"]
+
+
+@pytest.mark.parametrize("identity,expected", [
+    ({"parent_author": "alice:split", "member_login": "ALICE:solve"}, 25),
+    ({"parent_author": "bob", "user_id": "bob:solve"}, 25),
+    ({"parent_author": "carol", "user_id": "carol:solve", "member_login": "dave"}, 0),
+    ({"parent_author": "github:split", "user_id": "github:123"}, 0),
+    ({"parent_author": ":worker", "member_login": ":worker"}, 0),
+    ({"self_decomposed": True}, 25),
+    ({"same_template": True}, 25),
+])
+def test_replay_low_value_drain_uses_host_members(identity, expected):
+    now = datetime.now(timezone.utc)
+    report = replay([
+        {"occurred_at": now, "features": {"difficulty": "chore", **identity}},
+        {"occurred_at": now, "features": {"difficulty": "normal"}},
+    ], "legacy_v1", capacity=10000, refill_per_hour=100)
+    baseline = report["policies"]["legacy_v1"]
+    assert baseline["total_score"] == 8
+    assert baseline["low_value_drain_pct"] == expected
+
+
+@pytest.mark.parametrize("duration,expected", [
+    (0, 25), ("180", 25), (180.01, 0), (None, 0), (-1, 0),
+    ("unknown", 0), ("NaN", 0), ("Infinity", 0), (False, 0),
+])
+def test_low_value_drain_requires_a_valid_quick_chore_duration(duration, expected):
+    summary = metrics([
+        ({"difficulty": "chore", "time_to_solve_seconds": duration}, 2),
+        ({"difficulty": "normal", "time_to_solve_seconds": 30}, 6),
+    ])
+    assert summary["low_value_drain_pct"] == expected
 
 
 @pytest.mark.asyncio

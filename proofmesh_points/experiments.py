@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 import json
 
-from .strategies import POLICIES, canonical, evaluate_batch, numeric
+from .strategies import POLICIES, _same_author, canonical, evaluate_batch, numeric
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,8 +233,7 @@ class _Metrics:
             if numeric(features.get("stalled_hours")) >= 24:
                 self.bottlenecks += 1
                 self.clearance += numeric(features.get("clearance_hours"), numeric(features.get("stalled_hours")))
-        is_quick = features.get("time_to_solve_seconds") is not None and numeric(features["time_to_solve_seconds"]) <= 180
-        if _low_value(features, is_quick):
+        if _low_value(features):
             self.drain += score
 
     def report(self):
@@ -255,12 +254,14 @@ def metrics(samples):
     return summary.report()
 
 
-def _low_value(features, is_quick):
-    parent = canonical(features.get("parent_author"))
+def _low_value(features):
+    if features.get("same_template") is True or _same_author(features):
+        return True
+    seconds = features.get("time_to_solve_seconds")
     return (
-        features.get("same_template") is True or features.get("self_decomposed") is True
-        or bool(parent and parent == canonical(features.get("member_login")))
-        or (is_quick and features.get("difficulty") == "chore")
+        features.get("difficulty") == "chore"
+        and not isinstance(seconds, bool)
+        and 0 <= numeric(seconds, -1) <= 180
     )
 
 
