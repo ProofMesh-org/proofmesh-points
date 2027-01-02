@@ -152,13 +152,15 @@ async def invalidate_split(conn, claim: SplitInvalidated):
     elif claim.reason == "TAUTOLOGICAL_SPLIT":
         # A separate adjudication can confirm an earlier replan. Preserve
         # its original receipt and spending, and never refund it again.
+        # A legacy replan can lack the freeze used by subsequent proofs.
         changed = await conn.fetchval("""
             UPDATE pm_points.split_invalidations
-            SET reason='TAUTOLOGICAL_SPLIT', member_login=$5
+            SET reason='TAUTOLOGICAL_SPLIT', member_login=$5,
+                root_budget_difficulty=COALESCE(root_budget_difficulty, $6)
             WHERE task_id=$1 AND node_id=$2 AND node_version=$3
               AND user_id=$4 AND reason='REPLAN'
             RETURNING true
-        """, *identity, claim.user_id, claim.member_login) is True
+        """, *identity, claim.user_id, claim.member_login, claim.root_budget_difficulty) is True
 
     penalty = await confirmed_penalty(conn, claim.user_id)
     response = {

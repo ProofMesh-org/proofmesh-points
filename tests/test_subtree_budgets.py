@@ -381,6 +381,39 @@ def replan(task, version, author):
     }
 
 
+@pytest.mark.parametrize("initial,confirmed,direct_hint,cap", [
+    (None, "normal", None, 6),
+    (None, "normal", "hard", 6),
+    ("chore", "hard", None, 2),
+    ("normal", None, None, 6),
+])
+async def test_confirmed_replan_fills_only_a_missing_root_cap(subtree_api, initial, confirmed, direct_hint, cap):
+    client, pool = subtree_api
+    await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+    first = replan("t", 1, "planner")
+    del first["root_budget_difficulty"]
+    upgrade = {**first, "reason": "TAUTOLOGICAL_SPLIT", "idempotency_key": "confirmed"}
+    for event, difficulty in ((first, initial), (upgrade, confirmed)):
+        if difficulty is not None:
+            event["root_budget_difficulty"] = difficulty
+    old = await post(client, "/v1/claims", first)
+    new = await post(client, "/v1/claims", upgrade)
+    assert old["low_quality_split_penalty"] == 0 and new["low_quality_split_penalty"] == 1
+    assert await post(client, "/v1/claims", first) == old
+    assert await post(client, "/v1/claims", upgrade) == new
+    assert not await pool.fetchval("SELECT 1 FROM pm_points.credit_ledger")
+
+    # A direct proof cannot raise the original cap, even before a budget row exists.
+    direct = receipt("t", branch("r", 0, "hard"), node_version=2)
+    if direct_hint is not None:
+        direct["evidence"]["root_budget_difficulty"] = direct_hint
+    award = await post(client, "/v1/claims", direct)
+    assert award["awarded_score"] == cap
+    assert tuple(await pool.fetchrow("""
+        SELECT reason, root_budget_difficulty, idempotency_key FROM pm_points.split_invalidations
+    """)) == ("TAUTOLOGICAL_SPLIT", initial or confirmed, first["idempotency_key"])
+
+
 async def test_reversed_dividend_allows_only_newer_closed_generation(subtree_api):
     client, pool = subtree_api
     await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})

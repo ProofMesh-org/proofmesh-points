@@ -117,7 +117,9 @@ credits, and prevents a delayed merge from paying that version. It reports
 snapshot. Reversals refund the funding pools without resetting branch spending.
 For a later confirmation send a separate reason-specific idempotency key
 with the same owner and version. This upgrades one replan, adds one strike
-and never repeats the refund. Later replans cannot downgrade a confirmation.
+and never repeats the refund. If the replan omitted the frozen root difficulty,
+the confirmation can supply it for future settlements. An existing freeze is
+never overwritten. Later replans cannot downgrade a confirmation.
 Old retries return the original decision, including the original strike count.
 Before rollout reconcile any previously exported Host strike counters against
 confirmed incidents only. Historical replays do not correct external counters.
