@@ -62,16 +62,20 @@ async def reverse_credit(conn, claim: Reversal):
     # Keep the current login if the member has since renamed. Fail closed
     # instead of flooring an inconsistent materialized balance.
     compute = original["pool_id"] == "compute_pool"
+    verified_leaf = 1 if original["claim_type"] == "PROOF_SOLVED" else 0
+    accepted_decomp = 1 if original["claim_type"] == "DECOMP_ACCEPTED" else 0
     total = await conn.fetchval("""
         UPDATE pm_points.member_balances
         SET total_score=total_score-$2, solve_score=solve_score-$3,
             compute_score=compute_score-$4, legacy_shadow_score=legacy_shadow_score-$5,
+            verified_leaves=GREATEST(0, verified_leaves-$6),
+            accepted_decompositions=GREATEST(0, accepted_decompositions-$7),
             updated_at=clock_timestamp()
         WHERE user_id=$1 AND total_score >= $2 AND solve_score >= $3
           AND compute_score >= $4 AND legacy_shadow_score >= $5
         RETURNING total_score
     """, original["user_id"], score, ZERO if compute else score, score if compute else ZERO,
-        original["legacy_equiv_score"])
+        original["legacy_equiv_score"], verified_leaf, accepted_decomp)
     if total is None:
         raise HTTPException(409, "Member balance does not cover the credit")
     await conn.execute("""

@@ -32,22 +32,12 @@ def format_markdown(members: list[dict]) -> str:
 
 @router.get("/v1/leaderboard")
 async def leaderboard(request: Request):
-    async with request.app.state.pool.acquire() as conn:
+    async with request.app.state.pool.acquire(timeout=2) as conn:
         rows = await conn.fetch(
-            """WITH outcomes AS (
-                   SELECT user_id,
-                          count(*) FILTER (WHERE claim_type='PROOF_SOLVED') AS verified_leaves,
-                          count(*) FILTER (WHERE claim_type='DECOMP_ACCEPTED') AS accepted_decompositions
-                   FROM pm_points.credit_ledger c
-                   WHERE NOT EXISTS (
-                       SELECT 1 FROM pm_points.credit_ledger r WHERE r.reverses_ledger_id=c.ledger_id
-                   )
-                   GROUP BY user_id
-               )
-               SELECT b.*, coalesce(o.verified_leaves,0) AS verified_leaves,
-                      coalesce(o.accepted_decompositions,0) AS accepted_decompositions
-               FROM pm_points.member_balances b LEFT JOIN outcomes o USING(user_id)
-               ORDER BY b.total_score DESC,b.member_login,b.user_id"""
+            """SELECT user_id, member_login, total_score, solve_score, compute_score,
+                      verified_leaves, accepted_decompositions
+               FROM pm_points.member_balances
+               ORDER BY total_score DESC, member_login, user_id"""
         )
     total = sum(row["total_score"] for row in rows)
     members = [
@@ -77,7 +67,7 @@ def extra_leases(score) -> int:
 
 @router.get("/v1/members/{user_id}/quota-snapshot")
 async def quota_snapshot(request: Request, user_id: str):
-    async with request.app.state.pool.acquire() as conn:
+    async with request.app.state.pool.acquire(timeout=2) as conn:
         row = await conn.fetchrow(
             """SELECT user_id,total_score,solve_score,compute_score,updated_at
                FROM pm_points.member_balances WHERE user_id=$1""",
@@ -130,7 +120,7 @@ async def host_quota_snapshot(
     """Include penalties only in the authenticated Host snapshot."""
     if member_login and after:
         raise HTTPException(422, "Choose either a login batch or a page cursor")
-    async with request.app.state.pool.acquire() as conn:
+    async with request.app.state.pool.acquire(timeout=2) as conn:
         if member_login:
             rows = await conn.fetch(_BATCH_QUOTA, member_login)
         else:

@@ -51,7 +51,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     read_started = monotonic()
     experiment_fallbacks = 0
     if missing:
-        async with pool.acquire() as conn, conn.transaction():
+        async with pool.acquire(timeout=2) as conn, conn.transaction():
             # Requests for one member can overlap across workers. Lease marking and
             # renewal share this lock so mixed batches cannot deadlock each other.
             capped = await subtree_enabled(conn)

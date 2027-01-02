@@ -132,3 +132,96 @@ async def test_policy_and_lineage_survive_restart():
         assert reply["quotes"][0] == {**original["quotes"][0], "cache_hit": True}
         quota = (await client.get(f"/v1/members/{member}/quota-snapshot")).raise_for_status().json()
         assert quota["total_score"] == 1.35 and quota["extra_leases"] == 0
+
+
+async def test_materialized_leaderboard_counts_and_perf_indexes(api):
+    client, pool = api
+    # Verify migration 010 indexes exist and member_balances outcome counters stay exact.
+    indexes = {
+        row["indexname"]
+        for row in await pool.fetch(
+            "SELECT indexname FROM pg_indexes WHERE schemaname = 'pm_points'"
+        )
+    }
+    assert {
+        "idx_member_balances_board",
+        "idx_pool_ledger_time",
+        "idx_experiment_evaluations_claim_policy_time",
+    }.issubset(indexes)
+
+    proof_claim = {
+        "claim_type": "PROOF_SOLVED",
+        "idempotency_key": f"mat-proof-{uuid4().hex}",
+        "user_id": "mat-alice",
+        "member_login": "mat-alice",
+        "target_key": f"node:mat-{uuid4().hex}:leaf1",
+        "evidence": {
+            "task_id": "mat-task",
+            "node_id": "leaf1",
+            "verifier_verdict": "VERIFIED",
+            "difficulty": "normal",
+        },
+    }
+    award = (await client.post("/v1/claims", json=proof_claim)).raise_for_status().json()
+    assert award["granted"] is True
+
+    decomp_claim = {
+        "claim_type": "DECOMP_ACCEPTED",
+        "idempotency_key": f"mat-decomp-{uuid4().hex}",
+        "user_id": "mat-alice",
+        "member_login": "mat-alice",
+        "target_key": f"node:mat-{uuid4().hex}:root",
+        "evidence": {
+            "task_id": "mat-task",
+            "node_id": "root",
+            "verifier_verdict": "ACCEPTED",
+            "verified_leaf": True,
+            "source_leaf": "leaf1",
+            "solver_login": "mat-bob",
+            "ancestor_depth": 0,
+            "sibling_statements": ["a", "b"],
+        },
+    }
+    decomp = (await client.post("/v1/claims", json=decomp_claim)).raise_for_status().json()
+    assert decomp["granted"] is True
+
+    board = (await client.get("/v1/leaderboard")).raise_for_status().json()["members"]
+    alice = next(m for m in board if m["member"] == "mat-alice")
+    assert alice["verified_leaves"] == 1
+    assert alice["accepted_decompositions"] == 1
+
+    # Reversing the proof decrements verified_leaves without touching accepted_decompositions.
+    undo = {
+        "claim_type": "REVERSAL",
+        "idempotency_key": f"mat-undo-{uuid4().hex}",
+        "original_ledger_id": award["ledger_event_id"],
+    }
+    (await client.post("/v1/claims", json=undo)).raise_for_status()
+    board_after = (await client.get("/v1/leaderboard")).raise_for_status().json()["members"]
+    alice_after = next(m for m in board_after if m["member"] == "mat-alice")
+    assert alice_after["verified_leaves"] == 0
+    assert alice_after["accepted_decompositions"] == 1
+
+
+async def test_pool_acquire_timeout_returns_503():
+    class TimeoutAcquire:
+        async def __aenter__(self):
+            raise TimeoutError("pool exhausted")
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class TimeoutPool:
+        def acquire(self, *, timeout=None):
+            assert timeout is not None and timeout > 0
+            return TimeoutAcquire()
+
+    app = create_app(database_url="postgresql:///unused", service_token="tok")
+    app.state.pool = TimeoutPool()
+    app.state.service_token = "tok"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://points",
+    ) as client:
+        resp = await client.get("/v1/leaderboard")
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "database_pool_timeout"}

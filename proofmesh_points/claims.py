@@ -87,7 +87,7 @@ async def submit_claim(
 ):
     started = perf_counter()
     try:
-        async with request.app.state.pool.acquire() as conn, conn.transaction():
+        async with request.app.state.pool.acquire(timeout=5) as conn, conn.transaction():
             response, pool_id, circuit_open, created_at = await settle(
                 conn, claim,
                 max_retryable_future_skew_secs=request.app.state.settings.max_retryable_future_skew_secs,

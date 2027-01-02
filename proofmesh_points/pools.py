@@ -302,16 +302,21 @@ async def record_credit(
         score, baseline, policy_id, matched_quote_id, json.dumps(internal_debug_meta or {}, allow_nan=False))
     solve = ZERO if pool_id == "compute_pool" else score
     compute = score if pool_id == "compute_pool" else ZERO
+    verified_leaf = 1 if claim_type == "PROOF_SOLVED" else 0
+    accepted_decomp = 1 if claim_type == "DECOMP_ACCEPTED" else 0
     return await conn.fetchrow("""
         INSERT INTO pm_points.member_balances AS balance
-        (user_id, member_login, total_score, solve_score, compute_score, legacy_shadow_score)
-        VALUES ($1,$2,$3,$4,$5,$6)
+        (user_id, member_login, total_score, solve_score, compute_score, legacy_shadow_score,
+         verified_leaves, accepted_decompositions)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
         ON CONFLICT (user_id) DO UPDATE SET
             member_login=EXCLUDED.member_login,
             total_score=balance.total_score+EXCLUDED.total_score,
             solve_score=balance.solve_score+EXCLUDED.solve_score,
             compute_score=balance.compute_score+EXCLUDED.compute_score,
             legacy_shadow_score=balance.legacy_shadow_score+EXCLUDED.legacy_shadow_score,
+            verified_leaves=balance.verified_leaves+EXCLUDED.verified_leaves,
+            accepted_decompositions=balance.accepted_decompositions+EXCLUDED.accepted_decompositions,
             updated_at=clock_timestamp()
         RETURNING *
-    """, user_id, member_login, score, solve, compute, baseline)
+    """, user_id, member_login, score, solve, compute, baseline, verified_leaf, accepted_decomp)
