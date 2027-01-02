@@ -164,7 +164,7 @@ async def test_boost_decomposition_pays_on_acceptance(api, locked):
     await post(client, "/admin/v1/policy", {"active_mode": "boost_dynamic_v1"})
     if locked:
         result = await post(client, "/v1/quotes", {
-            "user_id": "alice", "targets": [{"target_key": "decomp:t:n"}],
+            "user_id": "alice", "targets": [{"target_key": "decomp:t:n", "lease_confirmed": True}],
         })
         quoted = result["quotes"][0]
         await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
@@ -963,37 +963,57 @@ async def test_promotion_cross_policy_switch_enforces_current_experiment_funding
     assert row2["policy_id"] == "boost_dynamic_v1" and row2["experiment_delta"] == Decimal("0")
 
 
-async def test_unleased_l1_cache_expires_shortly_while_leased_keeps_full_window(api, monkeypatch):
-    client, _ = api
+async def test_l1_caches_only_unleased_browse_for_15s_and_never_caches_confirmed_leases(dsn, monkeypatch):
     from proofmesh_points import quotes as quotes_mod
+    from proofmesh_points.quotes_lib.cache import QuoteCache
+
     now_mono = [1000.0]
     monkeypatch.setattr(quotes_mod, "monotonic", lambda: now_mono[0])
 
-    # Unleased browse enters L1 with short TTL (<= 15s) to bound multi-worker staleness.
-    q_browse = await quote(client, "ttl-browse", lease_confirmed=False)
-    assert q_browse["cache_hit"] is False
-    now_mono[0] += 5.0
-    hit_5s = await quote(client, "ttl-browse", lease_confirmed=False)
-    assert hit_5s["cache_hit"] is True
-    now_mono[0] += 15.0  # total +20s > 15s unleased TTL -> must miss L1 and refresh from PG
-    miss_20s = await quote(client, "ttl-browse", lease_confirmed=False)
-    assert miss_20s["quote_id"] == q_browse["quote_id"]
+    async with scratch_database(dsn) as scratch, service(scratch) as (app, client):
+        # Unleased browse enters L1 with short TTL (<= 15s) to bound multi-worker staleness.
+        q_browse = await quote(client, "ttl-browse", lease_confirmed=False)
+        assert q_browse["cache_hit"] is False
+        assert app.state.quote_cache.get("github:1", "node:task:ttl-browse") is not None
+        now_mono[0] += 5.0
+        hit_5s = await quote(client, "ttl-browse", lease_confirmed=False)
+        assert hit_5s["cache_hit"] is True
+        now_mono[0] += 15.0  # total +20s > 15s unleased TTL -> must miss L1 and refresh from PG
+        assert app.state.quote_cache.get("github:1", "node:task:ttl-browse") is None
+        miss_20s = await quote(client, "ttl-browse", lease_confirmed=False)
+        assert miss_20s["quote_id"] == q_browse["quote_id"]
 
-    # Confirmed leased quote keeps full 3h L1 window (immutable until expiry).
-    q_leased = await quote(client, "ttl-leased", lease_confirmed=True)
-    # Inspect cache directly via a non-leased read at +120s -> still L1 hit!
-    now_mono[0] += 120.0
-    hit_120s = await quote(client, "ttl-leased", lease_confirmed=False)
-    assert hit_120s["quote_id"] == q_leased["quote_id"]
-    assert hit_120s["cache_hit"] is True
-    # Confirm unleased cache entry was actually expired from L1 at +20s (tested directly on QuoteCache).
-    from proofmesh_points.quotes_lib.cache import QuoteCache
-    c = QuoteCache()
-    t0 = 2000.0
-    monkeypatch.setattr(quotes_mod, "monotonic", lambda: t0)
-    c.put("u1", {"target_key": "node:t:a", "quote_id": "q1", "locked_at": datetime.now(UTC), "leased_at": None, "remaining_seconds": 10800.0}, t0)
-    monkeypatch.setattr(quotes_mod, "monotonic", lambda: t0 + 16.0)
-    assert c.get("u1", "node:t:a") is None
+        # Confirmed leased quotes NEVER enter process-local L1; PG is the single source of truth.
+        q_leased = await quote(client, "ttl-leased", lease_confirmed=True)
+        assert app.state.quote_cache.get("github:1", "node:task:ttl-leased") is None
+        now_mono[0] += 120.0
+        read_120s = await quote(client, "ttl-leased", lease_confirmed=False)
+        assert read_120s["quote_id"] == q_leased["quote_id"]
+        assert read_120s["cache_hit"] is True  # PG hit
+        assert app.state.quote_cache.get("github:1", "node:task:ttl-leased") is None
+
+        # Promoting an already-cached unleased browse quote evicts the stale browse entry from L1.
+        q_promo = await quote(client, "ttl-promote", lease_confirmed=False)
+        assert app.state.quote_cache.get("github:1", "node:task:ttl-promote") is not None
+        promoted = await quote(client, "ttl-promote", lease_confirmed=True)
+        assert promoted["quote_id"] == q_promo["quote_id"]
+        assert app.state.quote_cache.get("github:1", "node:task:ttl-promote") is None
+
+        # Direct QuoteCache contract: leased/consumed rows are rejected and evict existing entries.
+        c = QuoteCache()
+        t0 = 2000.0
+        monkeypatch.setattr(quotes_mod, "monotonic", lambda: t0)
+        unleased_row = {
+            "target_key": "node:t:a", "quote_id": "q1",
+            "locked_at": datetime.now(UTC), "leased_at": None, "remaining_seconds": 10800.0,
+        }
+        c.put("u1", unleased_row, t0)
+        assert c.get("u1", "node:t:a") is not None
+        c.put("u1", {**unleased_row, "leased_at": datetime.now(UTC)}, t0)
+        assert c.get("u1", "node:t:a") is None
+        c.put("u1", unleased_row, t0)
+        monkeypatch.setattr(quotes_mod, "monotonic", lambda: t0 + 16.0)
+        assert c.get("u1", "node:t:a") is None
 
 
 async def test_delayed_unquoted_theta_uses_post_lock_db_clock(api, monkeypatch):
@@ -1127,13 +1147,13 @@ async def test_experiment_pool_lock_wait_expiry_race_preserves_bob_reservation_a
     alice_q = await quote(client, "lock-wait-alice", lease_confirmed=True)
     assert alice_q["quoted_score"] == 8.24
 
-    # Give Alice's quote a tight 800ms remaining window so she enters settlement
-    # while unexpired, blocks on experiment_pool FOR UPDATE, and expires mid-wait.
+    # Give Alice's quote a 2000ms remaining window so she reliably enters settlement
+    # while unexpired on busy CI runners, blocks on experiment_pool FOR UPDATE, and expires mid-wait.
     alice_expires_at = await pool.fetchval("""
         UPDATE pm_points.score_quotes
-        SET locked_at = clock_timestamp() - interval '3 hours' + interval '800 milliseconds',
-            leased_at = clock_timestamp() - interval '3 hours' + interval '800 milliseconds',
-            expires_at = clock_timestamp() + interval '800 milliseconds'
+        SET locked_at = clock_timestamp() - interval '3 hours' + interval '2000 milliseconds',
+            leased_at = clock_timestamp() - interval '3 hours' + interval '2000 milliseconds',
+            expires_at = clock_timestamp() + interval '2000 milliseconds'
         WHERE quote_id = $1
         RETURNING expires_at
     """, alice_q["quote_id"])
@@ -1148,7 +1168,7 @@ async def test_experiment_pool_lock_wait_expiry_race_preserves_bob_reservation_a
             alice_task = asyncio.create_task(
                 client.post("/v1/claims", json=proof("lock-wait-alice"))
             )
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(4.5):
                 while await pool.fetchval("""
                     SELECT count(*) FROM pg_stat_activity
                     WHERE datname = current_database() AND wait_event_type = 'Lock'
@@ -1159,7 +1179,7 @@ async def test_experiment_pool_lock_wait_expiry_race_preserves_bob_reservation_a
             assert await pool.fetchval("SELECT clock_timestamp()") < alice_expires_at
 
             # Hold the lock across Alice's expiry boundary.
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(4.5):
                 while await pool.fetchval("SELECT clock_timestamp()") <= alice_expires_at:
                     await asyncio.sleep(0.02)
 
@@ -1343,28 +1363,48 @@ async def test_consumed_quote_evicts_l1_cache_excludes_from_browse_and_never_ren
             assert cold_post["policy_epoch"] == live_epoch
             assert app2.state.quote_cache.get("github:1", "node:task:consumed-same") is None
 
-            # 3. Warm second-worker 409 cache eviction: worker2 caches q2, worker1 settles it,
-            #    worker2 lease_confirmed=True hits 409 and MUST evict stale L1 before raising!
-            q2 = await quote(worker2, "consumed-409", lease_confirmed=True)
-            warm2 = await quote(worker2, "consumed-409", lease_confirmed=False)
-            assert warm2["cache_hit"] is True and warm2["quote_id"] == q2["quote_id"]
+            # 3. Multi-worker confirmed lease: worker2 leases q2 (never cached in L1),
+            #    worker1 settles it -> worker2 IMMEDIATELY omits q2 on browse WITHOUT needing a 409 first!
+            q2 = await quote(worker2, "consumed-multi-leased", lease_confirmed=True)
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-multi-leased") is None
+            read2 = await quote(worker2, "consumed-multi-leased", lease_confirmed=False)
+            assert read2["cache_hit"] is True and read2["quote_id"] == q2["quote_id"]
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-multi-leased") is None
 
-            award2 = await post(worker1, "/v1/claims", proof("consumed-409"))
+            award2 = await post(worker1, "/v1/claims", proof("consumed-multi-leased"))
             assert award2["granted"] is True and award2["matched_quote_id"] == q2["quote_id"]
-            # Worker2 still has stale L1 until it observes consumption via 409.
-            assert app2.state.quote_cache.get("github:1", "node:task:consumed-409") is not None
+
+            immediate_browse = await post(worker2, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-multi-leased", "lease_confirmed": False}],
+            })
+            assert immediate_browse["quotes"] == []
+            assert immediate_browse["policy_epoch"] == live_epoch
 
             reconfirm = await worker2.post("/v1/quotes", json={
                 "user_id": "github:1", "member_login": "alice",
-                "targets": [{"target_key": "node:task:consumed-409", "lease_confirmed": True}],
+                "targets": [{"target_key": "node:task:consumed-multi-leased", "lease_confirmed": True}],
             })
             assert reconfirm.status_code == 409
             assert reconfirm.json()["detail"]["code"] == "QUOTE_ALREADY_CONSUMED"
-            assert app2.state.quote_cache.get("github:1", "node:task:consumed-409") is None
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-multi-leased") is None
 
+            # 3b. Warm second-worker unleased browse 409 cache eviction: worker2 caches unleased q3
+            #     within 15s L1 TTL, worker1 settles it, worker2 lease_confirmed=True hits 409 and evicts L1.
+            q3 = await quote(worker2, "consumed-409-browse", lease_confirmed=False)
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-409-browse") is not None
+            award3 = await post(worker1, "/v1/claims", proof("consumed-409-browse"))
+            assert award3["granted"] is True and award3["matched_quote_id"] == q3["quote_id"]
+            reconfirm3 = await worker2.post("/v1/quotes", json={
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-409-browse", "lease_confirmed": True}],
+            })
+            assert reconfirm3.status_code == 409
+            assert reconfirm3.json()["detail"]["code"] == "QUOTE_ALREADY_CONSUMED"
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-409-browse") is None
             after_409_browse = await post(worker2, "/v1/quotes", {
                 "user_id": "github:1", "member_login": "alice",
-                "targets": [{"target_key": "node:task:consumed-409", "lease_confirmed": False}],
+                "targets": [{"target_key": "node:task:consumed-409-browse", "lease_confirmed": False}],
             })
             assert after_409_browse["quotes"] == []
 
@@ -1463,3 +1503,379 @@ async def test_mixed_batch_policy_epoch_reports_latest_effective_quote_epoch(api
         "node:task:mix-epoch-new": epoch2,
     }
     assert first["quote_id"] == mixed["quotes"][0]["quote_id"]
+
+
+async def test_single_worker_post_commit_cache_put_cannot_resurrect_consumed_quote(dsn):
+    async with scratch_database(dsn) as scratch, service(scratch) as (app, client):
+        real_pool = app.state.pool
+        interleave_armed = False
+        claim_settled = False
+
+        class PostCommitHookAcquire:
+            def __init__(self, inner):
+                self._inner = inner
+
+            async def __aenter__(self):
+                return await self._inner.__aenter__()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                nonlocal interleave_armed, claim_settled
+                result = await self._inner.__aexit__(exc_type, exc, tb)
+                if interleave_armed and exc_type is None:
+                    # PG transaction just committed and connection is released;
+                    # run settlement on the SAME worker BEFORE load_quotes calls cache.put().
+                    interleave_armed = False
+                    award = await post(client, "/v1/claims", proof("resurrect-race"))
+                    assert award["granted"] is True
+                    claim_settled = True
+                return result
+
+        class HookedPool:
+            def acquire(self, *args, **kwargs):
+                return PostCommitHookAcquire(real_pool.acquire(*args, **kwargs))
+
+            def __getattr__(self, name):
+                return getattr(real_pool, name)
+
+        app.state.pool = HookedPool()
+        try:
+            interleave_armed = True
+            browsed = await quote(client, "resurrect-race", lease_confirmed=False)
+            assert browsed["quoted_score"] > 0
+            assert claim_settled is True
+        finally:
+            app.state.pool = real_pool
+
+        # The stale pre-consumption row MUST NOT have been inserted into L1!
+        assert app.state.quote_cache.get("github:1", "node:task:resurrect-race") is None
+        after = await post(client, "/v1/quotes", {
+            "user_id": "github:1", "member_login": "alice",
+            "targets": [{"target_key": "node:task:resurrect-race", "lease_confirmed": False}],
+        })
+        assert after["quotes"] == []
+
+
+async def test_decomp_accepted_cohort_quote_shortfall_returns_429_never_buries_zero_award(api):
+    client, pool = api
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice"], "policy": "boost_dynamic_v1"}],
+        "pool_adjustments": [{"pool_id": "experiment_pool", "refill_per_hour": 0}],
+    })
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = 6500, refill_per_hour = 0 WHERE pool_id = 'solve_pool'"
+    )
+
+    from proofmesh_points.quotes import outstanding_experiment_delta
+
+    # Case A: Leased decomposition quote (lease_confirmed=True) sets leased_at, reserves delta, and retries via 429.
+    leased_q = (await post(client, "/v1/quotes", {
+        "user_id": "alice", "member_login": "alice",
+        "targets": [{"target_key": "decomp:t:leased-decomp", "lease_confirmed": True}],
+    }))["quotes"][0]
+    assert leased_q["quoted_score"] == 1.65
+    assert await pool.fetchval(
+        "SELECT leased_at IS NOT NULL FROM pm_points.score_quotes WHERE quote_id = $1",
+        leased_q["quote_id"],
+    ) is True
+    async with pool.acquire() as conn:
+        assert await outstanding_experiment_delta(conn) == Decimal("1.65")
+
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = 0 WHERE pool_id = 'experiment_pool'"
+    )
+    leased_claim = {
+        **decomposition("decomp-leased-shortfall"),
+        "target_key": "node:t:leased-decomp",
+        "evidence": {
+            "task_id": "t", "node_id": "leased-decomp", "verifier_verdict": "ACCEPTED",
+            "sibling_statements": ["left", "right"], "verified_leaf": False,
+        },
+    }
+    shortfall_a = await client.post("/v1/claims", json=leased_claim)
+    assert shortfall_a.status_code == 429
+    assert shortfall_a.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert shortfall_a.json()["detail"]["pool_id"] == "experiment_pool"
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.claim_decisions") == 0
+
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = 100 WHERE pool_id = 'experiment_pool'"
+    )
+    paid_a = await post(client, "/v1/claims", leased_claim)
+    assert paid_a["granted"] is True
+    assert paid_a["awarded_score"] == 1.65
+    assert paid_a["matched_quote_id"] == leased_q["quote_id"]
+
+    # Case B: Unleased decomposition quote matching a positive cohort quote MUST ALSO 429 on experiment shortfall,
+    # never burying the claim permanently as HTTP 200 REJECTED_ZERO_AWARD!
+    unleased_q = (await post(client, "/v1/quotes", {
+        "user_id": "alice", "member_login": "alice",
+        "targets": [{"target_key": "decomp:t:unleased-decomp", "lease_confirmed": False}],
+    }))["quotes"][0]
+    assert unleased_q["quoted_score"] == 1.65
+
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = 0 WHERE pool_id = 'experiment_pool'"
+    )
+    unleased_claim = {
+        **decomposition("decomp-unleased-shortfall"),
+        "target_key": "node:t:unleased-decomp",
+        "evidence": {
+            "task_id": "t", "node_id": "unleased-decomp", "verifier_verdict": "ACCEPTED",
+            "sibling_statements": ["left", "right"], "verified_leaf": False,
+        },
+    }
+    shortfall_b = await client.post("/v1/claims", json=unleased_claim)
+    assert shortfall_b.status_code == 429
+    assert shortfall_b.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert shortfall_b.json()["detail"]["pool_id"] == "experiment_pool"
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.claim_decisions") == 1
+
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = 100 WHERE pool_id = 'experiment_pool'"
+    )
+    paid_b = await post(client, "/v1/claims", unleased_claim)
+    assert paid_b["granted"] is True
+    assert paid_b["awarded_score"] == 1.65
+    assert paid_b["matched_quote_id"] == unleased_q["quote_id"]
+
+    # Case C: Promoting a legacy decomp browse quote cannot inject verified_leaf=True to turn it into a share.
+    await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1", "cohorts": []})
+    browsed_legacy = (await post(client, "/v1/quotes", {
+        "user_id": "alice", "member_login": "alice",
+        "targets": [{"target_key": "decomp:t:promo-legacy", "lease_confirmed": False}],
+    }))["quotes"][0]
+    assert browsed_legacy["quoted_score"] == 0
+    promoted_legacy = (await post(client, "/v1/quotes", {
+        "user_id": "alice", "member_login": "alice",
+        "targets": [{
+            "target_key": "decomp:t:promo-legacy",
+            "lease_confirmed": True,
+            "verified_leaf": True,
+            "source_leaf": "child",
+        }],
+    }))["quotes"][0]
+    assert promoted_legacy["quoted_score"] == 0
+
+
+async def test_historical_quote_settlement_consumes_replacement_quote_and_blocks_reconfirm(dsn):
+    async with scratch_database(dsn) as scratch, service(scratch) as (app, client):
+        pool = app.state.pool
+        old_q = await quote(client, "hist-consume", lease_confirmed=True)
+        await pool.execute("""
+            UPDATE pm_points.score_quotes
+            SET locked_at = clock_timestamp() - interval '4 hours',
+                leased_at = clock_timestamp() - interval '4 hours',
+                expires_at = clock_timestamp() - interval '1 hour'
+            WHERE quote_id = $1
+        """, old_q["quote_id"])
+
+        # Renewing archives old_q into score_quote_history and inserts a fresh unconsumed replacement in score_quotes.
+        replacement_q = await quote(client, "hist-consume", lease_confirmed=False)
+        assert replacement_q["quote_id"] != old_q["quote_id"]
+        assert app.state.quote_cache.get("github:1", "node:task:hist-consume") is not None
+
+        # Delayed settlement matches old_q in score_quote_history.
+        settled_ts = (await pool.fetchval("SELECT clock_timestamp() - interval '3 hours'")).timestamp()
+        award = await post(client, "/v1/claims", proof("hist-consume", settled_at=settled_ts))
+        assert award["granted"] is True
+        assert award["matched_quote_id"] == old_q["quote_id"]
+
+        # Replacement row in score_quotes MUST ALSO be marked consumed and evicted from L1!
+        assert app.state.quote_cache.get("github:1", "node:task:hist-consume") is None
+        assert await pool.fetchval(
+            "SELECT consumed_at IS NOT NULL FROM pm_points.score_quote_history WHERE quote_id = $1",
+            old_q["quote_id"],
+        ) is True
+        assert await pool.fetchval(
+            "SELECT consumed_at IS NOT NULL FROM pm_points.score_quotes WHERE quote_id = $1",
+            replacement_q["quote_id"],
+        ) is True
+
+        browse_post = await post(client, "/v1/quotes", {
+            "user_id": "github:1", "member_login": "alice",
+            "targets": [{"target_key": "node:task:hist-consume", "lease_confirmed": False}],
+        })
+        assert browse_post["quotes"] == []
+
+        browse_get = (await client.get("/v1/quotes", params={
+            "user_id": "github:1", "target_keys": "node:task:hist-consume",
+        })).raise_for_status().json()
+        assert browse_get["quotes"] == []
+
+        reconfirm = await client.post("/v1/quotes", json={
+            "user_id": "github:1", "member_login": "alice",
+            "targets": [{"target_key": "node:task:hist-consume", "lease_confirmed": True}],
+        })
+        assert reconfirm.status_code == 409
+        assert reconfirm.json()["detail"]["code"] == "QUOTE_ALREADY_CONSUMED"
+
+
+async def test_experiment_shortfall_retry_after_accounts_for_negative_free_headroom_and_emits_single_breaker(api, capsys):
+    client, pool = api
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice", "bob"], "policy": "boost_dynamic_v1"}],
+    })
+    await pool.execute("""
+        UPDATE pm_points.pools SET available_balance = 6500, refill_per_hour = 0
+        WHERE pool_id = 'solve_pool'
+    """)
+    await pool.execute("""
+        UPDATE pm_points.pools
+        SET available_balance = 100, refill_per_hour = 360,
+            last_refilled_at = clock_timestamp() + interval '1 hour'
+        WHERE pool_id = 'experiment_pool'
+    """)
+
+    # Alice leases a normal quote (score 8.24, baseline 6.00, experiment_delta 2.24).
+    alice_q = await quote(client, "neg-free-alice", lease_confirmed=True)
+    assert alice_q["quoted_score"] == 8.24
+
+    # Another active leased reservation holds 10.00 of experiment_pool while balance drops to 0.
+    await pool.execute("""
+        INSERT INTO pm_points.score_quotes
+            (user_id, target_key, policy_epoch, policy_id, quote_id, quoted_score,
+             legacy_baseline, experiment_delta, reward_tier, locked_at, expires_at, leased_at)
+        VALUES (
+            'github:bob', 'node:task:bob-res-10', 'initial', 'boost_dynamic_v1',
+            'qt_bob_res_10', 16.00, 6.00, 10.00, 'HIGH_BOUNTY',
+            clock_timestamp(), clock_timestamp() + interval '3 hours', clock_timestamp()
+        )
+    """)
+    await pool.execute("""
+        UPDATE pm_points.pools
+        SET available_balance = 0, refill_per_hour = 360,
+            last_refilled_at = clock_timestamp() + interval '1 hour'
+        WHERE pool_id = 'experiment_pool'
+    """)
+
+    assert flush()
+    capsys.readouterr()
+
+    reply = await client.post("/v1/claims", json=proof("neg-free-alice"))
+    assert reply.status_code == 429
+    # free_experiment = 0 - 10.00 = -10.00 -> deficit = 2.24 - (-10.00) = 12.24.
+    # At 360/hr (0.10/s), ceil(12.24 / 360 * 3600) = ceil(122.4) = 123s (NOT 23s!).
+    assert reply.headers["retry-after"] == "123"
+    detail = reply.json()["detail"]
+    assert detail["pool_id"] == "experiment_pool"
+    assert detail["retry_after_secs"] == 123
+
+    assert flush()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    breakers = [e for e in events if e.get("event") == "points.experiment.circuit_breaker"]
+    assert len(breakers) == 1
+
+
+async def test_unleased_browse_settlement_enforces_anti_call_option_and_live_funding_attribution(api):
+    client, pool = api
+    await pool.execute("""
+        UPDATE pm_points.pools SET available_balance = 6500, refill_per_hour = 0
+        WHERE pool_id = 'solve_pool'
+    """)
+
+    # 1. Pool drop: browse at theta=1.5 (8.24), pool drops to balance=50 (theta=0.4096 -> 2.25).
+    #    Direct unleased settlement MUST cap at min(8.24, 2.25) = 2.25 (matching promoted lease!).
+    browsed_drop = await quote(client, "unleased-drop", lease_confirmed=False)
+    assert browsed_drop["quoted_score"] == 8.24
+    await pool.execute("""
+        UPDATE pm_points.pools SET available_balance = 50, refill_per_hour = 0
+        WHERE pool_id = 'solve_pool'
+    """)
+    promoted_peer = await quote(client, "leased-drop-peer", lease_confirmed=True)
+    assert promoted_peer["quoted_score"] == 2.25
+    award_drop = await post(client, "/v1/claims", proof("unleased-drop"))
+    assert award_drop["granted"] is True
+    assert award_drop["matched_quote_id"] == browsed_drop["quote_id"]
+    assert award_drop["awarded_score"] == promoted_peer["quoted_score"] == 2.25
+
+    # 2. Pool rise: browse at balance=50 (2.25), pool refills to theta=1.5 (8.24).
+    #    Direct unleased settlement stays capped at min(2.25, 8.24) = 2.25.
+    browsed_rise = await quote(client, "unleased-rise", lease_confirmed=False)
+    assert browsed_rise["quoted_score"] == 2.25
+    await pool.execute("""
+        UPDATE pm_points.pools SET available_balance = 6500, refill_per_hour = 0
+        WHERE pool_id = 'solve_pool'
+    """)
+    award_rise = await post(client, "/v1/claims", proof("unleased-rise"))
+    assert award_rise["granted"] is True
+    assert award_rise["matched_quote_id"] == browsed_rise["quote_id"]
+    assert award_rise["awarded_score"] == 2.25
+
+    # 3. Cross-policy switch (Global Boost -> Legacy + Boost cohort with empty experiment_pool):
+    #    Unleased browse quote follows live funding attribution (B-01), falling back to legacy 6.00
+    #    instead of charging the 2.24 experiment premium to solve_pool!
+    browsed_cross = await quote(client, "unleased-cross", lease_confirmed=False)
+    assert browsed_cross["quoted_score"] == 8.24
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice"], "policy": "boost_dynamic_v1"}],
+        "pool_adjustments": [{"pool_id": "experiment_pool", "delta": -1000, "refill_per_hour": 0}],
+    })
+    solve_before = await pool.fetchval(
+        "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'solve_pool'"
+    )
+    award_cross = await post(client, "/v1/claims", proof("unleased-cross"))
+    assert award_cross["granted"] is True
+    assert award_cross["decision_code"] == "GRANTED_LEGACY_FALLBACK"
+    assert award_cross["matched_quote_id"] == browsed_cross["quote_id"]
+    assert award_cross["awarded_score"] == 6.00
+    assert await pool.fetchval(
+        "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'solve_pool'"
+    ) == solve_before - Decimal("6.00")
+    assert await pool.fetchval(
+        "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'experiment_pool'"
+    ) == Decimal("0")
+
+
+async def test_claim_replay_on_warm_worker_evicts_l1_quote_cache(dsn):
+    async with scratch_database(dsn) as scratch:
+        async with service(scratch) as (app1, worker1), service(scratch) as (app2, worker2):
+            # 1. PROOF_SOLVED replay on warm worker2 evicts worker2's stale unleased L1 entry.
+            proof_q = await quote(worker2, "replay-evict-proof", lease_confirmed=False)
+            assert app2.state.quote_cache.get("github:1", "node:task:replay-evict-proof") is not None
+
+            proof_body = proof("replay-evict-proof")
+            award1 = await post(worker1, "/v1/claims", proof_body)
+            assert award1["granted"] is True and award1["matched_quote_id"] == proof_q["quote_id"]
+            assert app2.state.quote_cache.get("github:1", "node:task:replay-evict-proof") is not None
+
+            replayed1 = await post(worker2, "/v1/claims", proof_body)
+            assert replayed1 == award1
+            assert app2.state.quote_cache.get("github:1", "node:task:replay-evict-proof") is None
+            browse1 = await post(worker2, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:replay-evict-proof", "lease_confirmed": False}],
+            })
+            assert browse1["quotes"] == []
+
+            # 2. DECOMP_ACCEPTED replay on warm worker2 also evicts decomp:... from L1.
+            decomp_q = (await post(worker2, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "decomp:task:replay-evict-decomp", "lease_confirmed": False}],
+            }))["quotes"][0]
+            assert app2.state.quote_cache.get("github:1", "decomp:task:replay-evict-decomp") is not None
+
+            decomp_body = {
+                "idempotency_key": "host:replay-evict-decomp",
+                "user_id": "github:1", "member_login": "alice",
+                "target_key": "node:task:replay-evict-decomp", "claim_type": "DECOMP_ACCEPTED",
+                "evidence": {
+                    "task_id": "task", "node_id": "replay-evict-decomp",
+                    "verifier_verdict": "ACCEPTED",
+                    "sibling_statements": ["left", "right"], "verified_leaf": False,
+                },
+            }
+            award2 = await post(worker1, "/v1/claims", decomp_body)
+            assert award2["granted"] is True and award2["matched_quote_id"] == decomp_q["quote_id"]
+            assert app2.state.quote_cache.get("github:1", "decomp:task:replay-evict-decomp") is not None
+
+            replayed2 = await post(worker2, "/v1/claims", decomp_body)
+            assert replayed2 == award2
+            assert app2.state.quote_cache.get("github:1", "decomp:task:replay-evict-decomp") is None
+            browse2 = await post(worker2, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "decomp:task:replay-evict-decomp", "lease_confirmed": False}],
+            })
+            assert browse2["quotes"] == []

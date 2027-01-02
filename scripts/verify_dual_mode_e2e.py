@@ -226,10 +226,25 @@ def verify(admin, host, points, pmev, member_id, outbox_dbs=None):
         ), target)
         for key in ("quote_id", "quoted_score", "locked_at", "expires_at"):
             require(
-                first[key] == inspected[key] == repeated[key] == leased[key],
-                f"Active lock changed {key}",
+                first[key] == inspected[key] == repeated[key],
+                f"Browse quote changed {key}",
             )
-        require(first.get("reward_badge"), "MCP quote lacks a reward badge")
+        require(leased["quote_id"] == first["quote_id"], "Lease promotion changed quote_id")
+        require(
+            amount(leased["quoted_score"]) <= amount(first["quoted_score"]),
+            "Lease promotion exceeded browse quote score",
+        )
+        first_locked = datetime.fromisoformat(first["locked_at"])
+        first_expires = datetime.fromisoformat(first["expires_at"])
+        leased_locked = datetime.fromisoformat(leased["locked_at"])
+        leased_expires = datetime.fromisoformat(leased["expires_at"])
+        require(leased_locked >= first_locked, "Lease promotion moved locked_at backward")
+        require(leased_expires >= first_expires, "Lease promotion shortened expires_at")
+        require(
+            leased_expires - leased_locked == timedelta(hours=3),
+            f"Promoted quote lock window was {leased_expires - leased_locked}",
+        )
+        require(first.get("reward_badge") and leased.get("reward_badge"), "MCP quote lacks a reward badge")
 
         proof_key = f"host:receipt:staging-{suffix}"
         proof_payload = {
@@ -248,8 +263,8 @@ def verify(admin, host, points, pmev, member_id, outbox_dbs=None):
         else:
             proof = claim(points, proof_payload)
         proof_score = amount(proof["awarded_score"])
-        require(proof["matched_quote_id"] == first["quote_id"], "Settlement used a different lock")
-        require(proof_score == amount(first["quoted_score"]), "Settlement differs from locked score")
+        require(proof["matched_quote_id"] == leased["quote_id"], "Settlement used a different lock")
+        require(proof_score == amount(leased["quoted_score"]), "Settlement differs from locked score")
         assert_pool_debit(points, "solve_pool", proof["ledger_event_id"], proof_score)
 
         now = datetime.now(timezone.utc)

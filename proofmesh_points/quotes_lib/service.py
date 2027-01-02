@@ -13,7 +13,7 @@ from fastapi import HTTPException
 
 from ..experiments import Pricing
 from .cache import QuoteCache
-from .models import LOCK_HOURS, QuoteRequest, QuoteResponse, public_quote
+from .models import LOCK_HOURS, QuoteRequest, QuoteResponse, QuoteTarget, public_quote
 from .pricing import pricing_inputs, reward_tier
 from .storage import (
     INSERT_NEW,
@@ -41,6 +41,14 @@ class PromotedQuote:
     pricing_theta: float
 
 
+def _target_pricing_data(target: QuoteTarget) -> dict:
+    data = target.model_dump(exclude_none=True, exclude_defaults=True)
+    if target.target_type == "decomposition":
+        # Descendant shares settle separately and never use this lock.
+        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED", verified_leaf=False)
+    return data
+
+
 def _downgrade_to_legacy(price: Pricing) -> Pricing:
     return Pricing(
         score=price.baseline_score,
@@ -48,6 +56,32 @@ def _downgrade_to_legacy(price: Pricing) -> Pricing:
         experiment_delta=Decimal(0),
         policy="legacy_v1",
         epoch=price.epoch,
+    )
+
+
+def _raise_if_consumed_leased(
+    cache: QuoteCache,
+    user_id: str,
+    targets: dict,
+    lease_keys: set[str],
+    consumed_keys: set[str],
+) -> None:
+    consumed_leased = [
+        key for key in targets
+        if key in lease_keys and key in consumed_keys
+    ]
+    if not consumed_leased:
+        return
+    for key in consumed_keys:
+        cache.evict(user_id, key)
+    raise HTTPException(
+        409,
+        {
+            "code": "QUOTE_ALREADY_CONSUMED",
+            "retryable": False,
+            "target_keys": consumed_leased,
+            "message": "Quote already consumed for this target.",
+        },
     )
 
 
@@ -98,10 +132,7 @@ async def _promote_leased_quotes(
     read_pool,
 ) -> int:
     """Promote existing unleased browse rows to 3h lease locks with anti-call-option pricing."""
-    promote_data = [
-        targets[key].model_dump(exclude_none=True, exclude_defaults=True)
-        for key in promote_keys
-    ]
+    promote_data = [_target_pricing_data(targets[key]) for key in promote_keys]
     current_prices = await price_batch(
         conn, promote_data, query.user_id,
         member_login=query.member_login,
@@ -201,8 +232,10 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     targets = {target.target_key: target for target in query.targets}
     if len(targets) != len(query.targets):
         raise HTTPException(422, "Duplicate target_key")
-    lease_keys = {key for key, target in targets.items()
-                  if target.lease_confirmed and target.target_type == "proof_node"}
+    lease_keys = {
+        key for key, target in targets.items()
+        if target.lease_confirmed and target.target_type in ("proof_node", "decomposition")
+    }
     rows, layers = {}, {}
     for key in targets:
         if key not in lease_keys and (row := cache.get(query.user_id, key)) is not None:
@@ -213,6 +246,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     experiment_fallbacks = 0
     fallback_policy_epoch: str | None = None
     if missing:
+        generations = {key: cache.generation(query.user_id, key) for key in missing}
         consumed_keys: set[str] = set()
         async with pool.acquire() as conn, conn.transaction():
             # Requests for one member can overlap across workers. Lease marking and
@@ -231,36 +265,14 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                     renew = True
                     continue
                 rows[key], layers[key] = dict(row), "PG"
-            consumed_leased = [
-                key for key in targets
-                if key in lease_keys and key in consumed_keys
-            ]
-            if consumed_leased:
-                for key in consumed_keys:
-                    cache.evict(query.user_id, key)
-                raise HTTPException(
-                    409,
-                    {
-                        "code": "QUOTE_ALREADY_CONSUMED",
-                        "retryable": False,
-                        "target_keys": consumed_leased,
-                        "message": "Quote already consumed for this target.",
-                    },
-                )
+            _raise_if_consumed_leased(cache, query.user_id, targets, lease_keys, consumed_keys)
             pending = [key for key in missing if key not in rows and key not in consumed_keys]
             config = None
             theta = None
             if pending:
                 config = await load_config(conn)
                 theta = (await read_pool(conn, "solve_pool")).thermostat_coeff
-                target_data = []
-                for key in pending:
-                    target = targets[key]
-                    data = target.model_dump(exclude_none=True, exclude_defaults=True)
-                    if target.target_type == "decomposition":
-                        # Descendant shares settle separately and never use this lock.
-                        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED", verified_leaf=False)
-                    target_data.append(data)
+                target_data = [_target_pricing_data(targets[key]) for key in pending]
                 feature_args = {
                     "member_login": query.member_login,
                     "user_features": query.user_features,
@@ -349,22 +361,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                         if row["remaining_seconds"] <= 0:
                             continue
                         rows[key], layers[key] = dict(row), "PG"
-                    consumed_leased = [
-                        key for key in targets
-                        if key in lease_keys and key in consumed_keys
-                    ]
-                    if consumed_leased:
-                        for key in consumed_keys:
-                            cache.evict(query.user_id, key)
-                        raise HTTPException(
-                            409,
-                            {
-                                "code": "QUOTE_ALREADY_CONSUMED",
-                                "retryable": False,
-                                "target_keys": consumed_leased,
-                                "message": "Quote already consumed for this target.",
-                            },
-                        )
+                    _raise_if_consumed_leased(cache, query.user_id, targets, lease_keys, consumed_keys)
                     if any(key not in rows and key not in consumed_keys for key in unresolved):
                         raise HTTPException(
                             503,
@@ -399,7 +396,12 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 continue
             if "cached_public" not in rows[key]:
                 rows[key]["cached_public"] = public_quote(rows[key], cache_hit=layers[key] != "COMPUTE")
-            cache.put(query.user_id, rows[key], read_started)
+            cache.put(
+                query.user_id,
+                rows[key],
+                read_started,
+                expected_generation=generations[key],
+            )
 
     metrics = Counter()
     result = []

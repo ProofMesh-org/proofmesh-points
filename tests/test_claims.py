@@ -137,8 +137,8 @@ async def check_rolled_quote(client, pool, user, identity):
     async with pool.acquire() as conn:
         await conn.execute(
             """INSERT INTO pm_points.score_quotes
-               (user_id,target_key,policy_epoch,quote_id,quoted_score,legacy_baseline,locked_at,expires_at)
-               VALUES ($1,$2,'older',$3,21,6,$4,$5)""",
+               (user_id,target_key,policy_epoch,quote_id,quoted_score,legacy_baseline,locked_at,expires_at,leased_at)
+               VALUES ($1,$2,'older',$3,21,6,$4,$5,$4)""",
             user, canonical, historical_id, settled - timedelta(hours=2), settled + timedelta(hours=1),
         )
     replacement = await client.post("/v1/quotes", json={
@@ -372,9 +372,10 @@ async def test_colon_pairs_have_independent_quotes_and_credits(settlement, decom
     prefix = "decomp" if decomposition else "node"
     user = uuid4().hex
     pairs = [("a:b", "c"), ("a", "b:c")]
+    difficulties = ["chore", "hard"]
     targets = [
         {"target_key": f"{prefix}:a:b:c", "task_id": task, "node_id": node, "difficulty": difficulty}
-        for (task, node), difficulty in zip(pairs, ["chore", "hard"], strict=True)
+        for (task, node), difficulty in zip(pairs, difficulties, strict=True)
     ]
     response = await client.post("/v1/quotes", json={"user_id": user, "targets": targets})
     quotes = response.raise_for_status().json()["quotes"]
@@ -388,7 +389,7 @@ async def test_colon_pairs_have_independent_quotes_and_credits(settlement, decom
         receipt = {
             "idempotency_key": uuid4().hex, "user_id": user, "member_login": "alice",
             "claim_type": "DECOMP_ACCEPTED" if decomposition else "PROOF_SOLVED",
-            "target_key": keys[1 - i],
+            "target_key": keys[1 - i], "difficulty": difficulties[i],
             "evidence": {"task_id": task, "node_id": node,
                          "verifier_verdict": "ACCEPTED" if decomposition else "VERIFIED"},
         }

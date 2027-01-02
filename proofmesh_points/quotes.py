@@ -35,6 +35,7 @@ from .quotes_lib.models import (
     INCENTIVE_BANNER,
     LOCK_HOURS,
     MAX_TARGETS,
+    PREVIEW_REWARD_BADGES,
     PUBLIC_HIGHLIGHTS,
     REWARD_BADGES,
     TARGET_KEY_MAX_BYTES,
@@ -73,7 +74,7 @@ from .quotes_lib.storage import (
 # Keep wildcard imports compatible, including the original imported dependencies.
 __all__ = [
     "INCENTIVE_BANNER", "INSERT_COLUMNS", "INSERT_NEW", "INSERT_QUOTES", "INSERT_SHARED",
-    "LOCK_HOURS", "MAX_TARGETS", "PROMOTE_QUOTES", "PUBLIC_HIGHLIGHTS", "READ_QUOTES",
+    "LOCK_HOURS", "MAX_TARGETS", "PREVIEW_REWARD_BADGES", "PROMOTE_QUOTES", "PUBLIC_HIGHLIGHTS", "READ_QUOTES",
     "REWARD_BADGES", "ROUND_DOWN", "ROW_FIELDS", "TARGET_KEY_MAX_BYTES", "UPSERT", "APIRouter",
     "AfterValidator", "Annotated", "Any", "BaseModel", "ConfigDict", "Counter", "Decimal",
     "EntityId", "Field", "HTTPException", "Literal", "OrderedDict", "Pricing", "PublicQuote",

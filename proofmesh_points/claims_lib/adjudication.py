@@ -11,10 +11,10 @@ from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..events import emit
 from ..experiments import Pricing, load_config, price_batch, record_evaluations
 from ..pools import InsufficientFunds, debit_pool, read_pool, record_credit
-from ..quotes import lock_quote_user, outstanding_experiment_delta, proof_key
+from ..quotes import lock_quote_user, outstanding_experiment_delta
 from ..strategies import has_verified_leaf
 from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew, retry_after_seconds
-from .receipts import proof_target, read_compute
+from .receipts import proof_target, quote_target_key, read_compute
 from .storage import balance, database_now, lock_name
 
 
@@ -84,15 +84,11 @@ async def adjudicate(
 
     theta = 1.0
     if not compute:
-        quote_target = canonical
-        if target["source_leaf"]:
-            quote_target = None
-        elif claim.claim_type == "DECOMP_ACCEPTED":
-            try:
-                quote_target = proof_key(target["task_id"], target["node_id"], decomposition=True)
-            except ValueError:
-                # A node label at the byte limit may not fit the longer decomp prefix.
-                return response, pool_id, False
+        try:
+            quote_target = quote_target_key(claim.claim_type, target)
+        except ValueError:
+            # A node label at the byte limit may not fit the longer decomp prefix.
+            return response, pool_id, False
         receipt_time = claim.evidence.get("settled_at")
         settled_at = None
         if receipt_time is not None:
@@ -129,11 +125,42 @@ async def adjudicate(
         if quote:
             if quote["pricing_inputs"]:
                 target.update(json.loads(quote["pricing_inputs"]))
-            if quote["pricing_theta"] is not None:
-                theta = quote["pricing_theta"]
-            pricing = Pricing(score=quote["quoted_score"], baseline_score=quote["legacy_baseline"],
-                              experiment_delta=quote["experiment_delta"], policy=quote["policy_id"],
-                              epoch=quote["policy_epoch"])
+            if quote["leased_at"] is not None:
+                if quote["pricing_theta"] is not None:
+                    theta = quote["pricing_theta"]
+                pricing = Pricing(score=quote["quoted_score"], baseline_score=quote["legacy_baseline"],
+                                  experiment_delta=quote["experiment_delta"], policy=quote["policy_id"],
+                                  epoch=quote["policy_epoch"])
+            else:
+                # Unleased browse quotes are indicative estimates: enforce the
+                # same anti-call-option cap and live-policy funding attribution
+                # as lease promotion so skipping lease_confirmed never pays more.
+                live_pool = await read_pool(conn, pool_id)
+                live_theta = float(live_pool.thermostat_coeff)
+                current, = await price_batch(
+                    conn, [target], claim.user_id,
+                    member_login=claim.member_login,
+                    theta=live_theta, config=config,
+                )
+                capped_score = min(quote["quoted_score"], current.score)
+                capped_baseline = current.baseline_score
+                capped_delta = min(
+                    current.experiment_delta,
+                    max(ZERO, capped_score - capped_baseline),
+                )
+                pricing = Pricing(
+                    score=capped_score,
+                    baseline_score=capped_baseline,
+                    experiment_delta=capped_delta,
+                    policy=current.policy,
+                    epoch=config.epoch,
+                )
+                old_theta = quote["pricing_theta"]
+                theta = (
+                    live_theta
+                    if old_theta is None or capped_score < quote["quoted_score"]
+                    else min(float(old_theta), live_theta)
+                )
         else:
             pool = await read_pool(conn, pool_id)
             theta = float(pool.thermostat_coeff)
@@ -147,7 +174,8 @@ async def adjudicate(
 
         # Older legacy locks priced acceptance as a descendant share. Only
         # a validated source leaf can earn that share, even after a mode switch.
-        if (claim.claim_type == "DECOMP_ACCEPTED" and pricing.policy == "legacy_v1"
+        if (claim.claim_type == "DECOMP_ACCEPTED"
+                and (pricing.policy == "legacy_v1" or (quote is not None and quote["policy_id"] == "legacy_v1"))
                 and not has_verified_leaf(claim.evidence)):
             response["decision_code"] = "REJECTED_ZERO_AWARD"
             return response, pool_id, False
@@ -182,16 +210,22 @@ async def adjudicate(
                         )
                         free_experiment = experiment.available_balance - other_reservations
                         if free_experiment < delta:
-                            experiment_shortfall_deficit = delta - max(ZERO, free_experiment)
+                            experiment_shortfall_deficit = delta - free_experiment
                             raise InsufficientFunds("Experiment budget reserved for existing quotes")
                         await debit_pool(conn, "experiment_pool", delta,
                                          ref_claim_id=ledger_id, policy_id=pricing.policy)
                 except InsufficientFunds:
                     circuit_open = True
-                    if leased_quote:
+                    fallback_award = pricing.baseline_score.quantize(CENT)
+                    if leased_quote or (
+                        claim.claim_type == "DECOMP_ACCEPTED"
+                        and quote is not None
+                        and awarded > ZERO
+                        and fallback_award <= ZERO
+                    ):
                         experiment_shortfall = True
                         raise
-                    awarded = pricing.baseline_score.quantize(CENT)
+                    awarded = fallback_award
                     delta = ZERO
             if awarded <= 0:
                 response["decision_code"] = "REJECTED_ZERO_AWARD"
@@ -207,11 +241,22 @@ async def adjudicate(
                 policy_id=pricing.policy, matched_quote_id=quote["quote_id"] if quote else None,
             )
             if quote:
-                table = "score_quote_history" if historical else "score_quotes"
-                await conn.execute(
-                    f"UPDATE pm_points.{table} SET consumed_at=clock_timestamp() WHERE quote_id=$1",
-                    quote["quote_id"],
-                )
+                if historical:
+                    await conn.execute(
+                        "UPDATE pm_points.score_quote_history SET consumed_at=clock_timestamp() WHERE quote_id=$1",
+                        quote["quote_id"],
+                    )
+                    await conn.execute(
+                        """UPDATE pm_points.score_quotes
+                           SET consumed_at=clock_timestamp()
+                           WHERE user_id=$1 AND target_key=$2 AND consumed_at IS NULL""",
+                        claim.user_id, quote["target_key"],
+                    )
+                else:
+                    await conn.execute(
+                        "UPDATE pm_points.score_quotes SET consumed_at=clock_timestamp() WHERE quote_id=$1",
+                        quote["quote_id"],
+                    )
                 if consumed_quotes is not None:
                     consumed_quotes.append((claim.user_id, quote["target_key"]))
             if target is None:
@@ -223,7 +268,7 @@ async def adjudicate(
                     member_login=claim.member_login, theta=theta, config=config, awarded_score=awarded,
                 )
     except InsufficientFunds:
-        if circuit_open and not experiment_shortfall:
+        if circuit_open:
             emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
                  decision_code="EXPERIMENT_POOL_BUDGET")
         await _raise_pool_shortfall(
@@ -267,17 +312,13 @@ async def _raise_pool_shortfall(
             scope="pool_exhausted",
             retry_after_secs=retry_after_seconds(deficit, pool.refill_per_hour),
         )
-    if leased_quote and experiment_shortfall:
-        emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
-             decision_code="EXPERIMENT_POOL_BUDGET")
+    if experiment_shortfall:
+        assert experiment_shortfall_deficit is not None
         pool = await read_pool(conn, "experiment_pool")
-        if experiment_shortfall_deficit is not None:
-            deficit = max(ZERO, experiment_shortfall_deficit)
-        else:
-            other_reservations = await outstanding_experiment_delta(conn)
-            deficit = max(ZERO, delta - max(ZERO, pool.available_balance - other_reservations))
+        deficit = max(ZERO, experiment_shortfall_deficit)
         raise PoolShortfall(
-            "experiment_pool", "Locked award awaits pool replenishment",
+            "experiment_pool",
+            "Locked award awaits pool replenishment" if leased_quote else "Quoted award awaits pool replenishment",
             scope="pool_exhausted",
             retry_after_secs=retry_after_seconds(deficit, pool.refill_per_hour),
         )

@@ -7,10 +7,9 @@ from fastapi import HTTPException
 
 from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..pools import refund_pool
-from ..quotes import proof_key
 from .adjudication import adjudicate
 from .models import ZERO, Claim, Reversal
-from .receipts import proof_target
+from .receipts import proof_target, quote_target_key
 from .storage import lock_name
 
 
@@ -18,14 +17,12 @@ def _replay_quote_key(claim: Claim) -> str | None:
     if claim.claim_type == "VERIFIER_UPTIME_30M":
         return None
     target = proof_target(claim)
-    if target is None or target["source_leaf"]:
+    if target is None:
         return None
-    if claim.claim_type == "DECOMP_ACCEPTED":
-        try:
-            return proof_key(target["task_id"], target["node_id"], decomposition=True)
-        except ValueError:
-            return None
-    return target["target_key"]
+    try:
+        return quote_target_key(claim.claim_type, target)
+    except ValueError:
+        return None
 
 
 async def reverse_credit(conn, claim: Reversal):

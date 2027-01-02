@@ -50,6 +50,42 @@ def test_public_policy_hides_pricing_parameters():
     assert "确认认领" in price_lock["summary"]
 
 
+def test_quote_badges_and_banner_distinguish_unleased_preview_from_confirmed_3h_lock():
+    assert "3h 锁价悬赏已激活" not in quotes.INCENTIVE_BANNER
+    assert "HIGH_BOUNTY" in quotes.INCENTIVE_BANNER
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    for tier in ("HIGH_BOUNTY", "BOOSTED", "STANDARD"):
+        base_row = {
+            "target_key": f"node:t:{tier}",
+            "quoted_score": Decimal("10.00"),
+            "reward_tier": tier,
+            "policy_id": "boost_dynamic_v1",
+            "quote_id": f"qt_{tier}",
+            "locked_at": now,
+            "expires_at": now,
+        }
+        preview = quotes.public_quote({**base_row, "leased_at": None}, cache_hit=False)
+        assert "(3h锁价)" not in preview.reward_badge
+        assert "3h 锁价悬赏" not in preview.reward_badge
+        assert "预估" in preview.reward_badge
+
+        confirmed = quotes.public_quote({**base_row, "leased_at": now}, cache_hit=False)
+        assert confirmed.reward_badge == quotes.REWARD_BADGES[tier]
+        assert confirmed.reward_badge != preview.reward_badge
+
+    uptime = quotes.public_quote({
+        "target_key": "uptime:w1",
+        "quoted_score": Decimal("3.50"),
+        "reward_tier": "STANDARD",
+        "policy_id": "verifier_slice_v1",
+        "quote_id": "qt_up",
+        "locked_at": now,
+        "expires_at": now,
+        "leased_at": None,
+    }, cache_hit=False)
+    assert uptime.reward_badge == "健康验证机待机奖励预估"
+
+
 def make_client(pool, *, authenticated: bool = True):
     token = "test-quotes-token"
     app = create_app(service_token=token)

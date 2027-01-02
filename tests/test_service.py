@@ -147,6 +147,179 @@ async def test_policy_and_lineage_survive_restart():
         assert quota["total_score"] == 1.35 and quota["extra_leases"] == 0
 
 
+def _check_eager_annotations_source(
+    source: str,
+    filename: str,
+    module_namespace: dict,
+) -> None:
+    """Evaluate annotations with Python 3.11-3.13 eager-evaluation semantics.
+
+    - Skips modules with ``from __future__ import annotations`` (PEP 563).
+    - Skips ``ast.AnnAssign`` inside function bodies (PEP 526: local variable
+      annotations are never evaluated at runtime).
+    - Excludes the currently defining class name from globals while evaluating
+      class-body field and method-signature annotations so unquoted class
+      self-references raise ``NameError`` just as they do on Python 3.11-3.13.
+    """
+    tree = ast.parse(source, filename=filename)
+    has_future_annotations = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    )
+    if has_future_annotations:
+        return
+
+    def eval_expr(expr: ast.expr, eval_globals: dict, eval_locals: dict) -> None:
+        eval(compile(ast.Expression(expr), filename, "eval"), eval_globals, eval_locals)
+
+    def eval_fn_signature(
+        fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+        eval_globals: dict,
+        eval_locals: dict,
+    ) -> None:
+        all_args = (
+            list(fn_node.args.posonlyargs)
+            + list(fn_node.args.args)
+            + list(fn_node.args.kwonlyargs)
+        )
+        for arg in all_args:
+            if arg.annotation is not None:
+                eval_expr(arg.annotation, eval_globals, eval_locals)
+        if fn_node.args.vararg and fn_node.args.vararg.annotation is not None:
+            eval_expr(fn_node.args.vararg.annotation, eval_globals, eval_locals)
+        if fn_node.args.kwarg and fn_node.args.kwarg.annotation is not None:
+            eval_expr(fn_node.args.kwarg.annotation, eval_globals, eval_locals)
+        if fn_node.returns is not None:
+            eval_expr(fn_node.returns, eval_globals, eval_locals)
+
+    def walk_block(
+        stmts: list[ast.stmt],
+        *,
+        scope: str,
+        eval_globals: dict,
+        eval_locals: dict,
+        cls_obj: type | None = None,
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.AnnAssign):
+                if scope in ("module", "class") and stmt.annotation is not None:
+                    eval_expr(stmt.annotation, eval_globals, eval_locals)
+                if (
+                    scope == "class"
+                    and cls_obj is not None
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.value is not None
+                    and stmt.target.id in cls_obj.__dict__
+                ):
+                    eval_locals[stmt.target.id] = cls_obj.__dict__[stmt.target.id]
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                eval_fn_signature(stmt, eval_globals, eval_locals)
+                # Function bodies run after enclosing class definition completes,
+                # so nested function signatures see module globals while local
+                # AnnAssign statements inside the body are skipped per PEP 526.
+                walk_block(
+                    stmt.body,
+                    scope="function",
+                    eval_globals=module_namespace,
+                    eval_locals={},
+                    cls_obj=None,
+                )
+            elif isinstance(stmt, ast.ClassDef):
+                candidate = (
+                    cls_obj.__dict__.get(stmt.name)
+                    if cls_obj is not None
+                    else module_namespace.get(stmt.name)
+                )
+                nested_cls = candidate if isinstance(candidate, type) else None
+                class_globals = {k: v for k, v in eval_globals.items() if k != stmt.name}
+                class_locals: dict = {}
+                walk_block(
+                    stmt.body,
+                    scope="class",
+                    eval_globals=class_globals,
+                    eval_locals=class_locals,
+                    cls_obj=nested_cls,
+                )
+                if scope == "class" and nested_cls is not None:
+                    eval_locals[stmt.name] = nested_cls
+            else:
+                if scope == "class" and cls_obj is not None and isinstance(stmt, ast.Assign):
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name) and target.id in cls_obj.__dict__:
+                            eval_locals[target.id] = cls_obj.__dict__[target.id]
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(stmt, attr, None)
+                    if isinstance(sub, list):
+                        walk_block(
+                            sub,
+                            scope=scope,
+                            eval_globals=eval_globals,
+                            eval_locals=eval_locals,
+                            cls_obj=cls_obj,
+                        )
+                if isinstance(stmt, (ast.Try, ast.TryStar)):
+                    for handler in stmt.handlers:
+                        walk_block(
+                            handler.body,
+                            scope=scope,
+                            eval_globals=eval_globals,
+                            eval_locals=eval_locals,
+                            cls_obj=cls_obj,
+                        )
+                elif isinstance(stmt, ast.Match):
+                    for case in stmt.cases:
+                        walk_block(
+                            case.body,
+                            scope=scope,
+                            eval_globals=eval_globals,
+                            eval_locals=eval_locals,
+                            cls_obj=cls_obj,
+                        )
+
+    walk_block(
+        tree.body,
+        scope="module",
+        eval_globals=module_namespace,
+        eval_locals=module_namespace,
+        cls_obj=None,
+    )
+
+
+def test_eager_annotation_checker_enforces_py311_class_self_ref_and_pep526():
+    # 1. Unquoted class-body field self-reference MUST fail NameError even when
+    #    Node is already bound in the post-import module namespace (Python 3.11-3.13).
+    bad_field = "class Node:\n    nxt: Node | None = None\n"
+    ns_field = {"Node": type("Node", (), {})}
+    with pytest.raises(NameError, match="Node"):
+        _check_eager_annotations_source(bad_field, "<test>", ns_field)
+
+    # 2. Unquoted method-signature self-reference MUST fail NameError (Python 3.11-3.13).
+    bad_method = "class Node:\n    def clone(self) -> Node:\n        return self\n"
+    ns_method = {"Node": type("Node", (), {})}
+    with pytest.raises(NameError, match="Node"):
+        _check_eager_annotations_source(bad_method, "<test>", ns_method)
+
+    # 3. Quoted self-reference and function-body local AnnAssign (PEP 526) MUST pass.
+    valid_source = (
+        "class Node:\n"
+        "    nxt: 'Node | None' = None\n"
+        "    def clone(self) -> 'Node':\n"
+        "        local_only: TypeCheckingOnlyName = self\n"
+        "        return local_only\n"
+    )
+    ns_valid: dict = {}
+    exec(valid_source, ns_valid)
+    _check_eager_annotations_source(valid_source, "<test>", ns_valid)
+
+    # 4. Future annotations module with unquoted self-reference passes.
+    future_source = "from __future__ import annotations\nclass Node:\n    nxt: Node | None = None\n"
+    ns_future: dict = {}
+    exec(future_source, ns_future)
+    _check_eager_annotations_source(future_source, "<test>", ns_future)
+
+
 def test_all_modules_resolve_annotations_eagerly():
     """Simulate Python 3.11-3.13 eager annotation evaluation across every package module."""
     module_names = [proofmesh_points.__name__] + sorted(
@@ -178,30 +351,9 @@ def test_all_modules_resolve_annotations_eagerly():
                         if getattr(fn, "__module__", None) == mod_name:
                             inspect.get_annotations(fn, eval_str=True)
 
-        # Also evaluate AST annotations in module globals for files without
-        # `from __future__ import annotations`, catching nested functions too.
         source_path = Path(mod.__file__)
-        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-        has_future_annotations = any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == "__future__"
-            and any(alias.name == "annotations" for alias in node.names)
-            for node in tree.body
+        _check_eager_annotations_source(
+            source_path.read_text(encoding="utf-8"),
+            str(source_path),
+            vars(mod),
         )
-        if not has_future_annotations:
-            namespace = vars(mod)
-            for node in ast.walk(tree):
-                exprs = []
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
-                    exprs.extend(arg.annotation for arg in all_args if arg.annotation is not None)
-                    if node.args.vararg and node.args.vararg.annotation is not None:
-                        exprs.append(node.args.vararg.annotation)
-                    if node.args.kwarg and node.args.kwarg.annotation is not None:
-                        exprs.append(node.args.kwarg.annotation)
-                    if node.returns is not None:
-                        exprs.append(node.returns)
-                elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
-                    exprs.append(node.annotation)
-                for expr in exprs:
-                    eval(compile(ast.Expression(expr), str(source_path), "eval"), namespace, namespace)

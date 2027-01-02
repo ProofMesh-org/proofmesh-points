@@ -144,3 +144,12 @@ def proof_target(claim: Claim) -> dict | None:
         "target_type": "proof_node", "target_key": canonical, "claim_type": claim.claim_type,
         "task_id": task, "node_id": node, "difficulty": claim.difficulty,
     }
+
+
+def quote_target_key(claim_type: str, target: dict) -> str | None:
+    """Derive the score_quotes target_key for a validated proof/decomp target."""
+    if target["source_leaf"]:
+        return None
+    if claim_type == "DECOMP_ACCEPTED":
+        return proof_key(target["task_id"], target["node_id"], decomposition=True)
+    return target["target_key"]

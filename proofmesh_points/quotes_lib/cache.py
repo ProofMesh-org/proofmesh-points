@@ -5,13 +5,27 @@ from dataclasses import replace
 
 
 class QuoteCache:
-    """Bounded LRU whose deadlines are derived from the database clock."""
+    """Bounded LRU for short-lived unleased browse quotes."""
+
+    # Only unleased browse quotes enter process-local L1, bounded to 15s so
+    # promotion or consumption on another worker cannot stay stale for hours.
+    # Confirmed leased quotes (`leased_at IS NOT NULL`) and consumed quotes
+    # (`consumed_at IS NOT NULL`) are never cached in L1; PostgreSQL is the
+    # authoritative source of truth across workers.
+    UNLEASED_L1_TTL_SECONDS = 15.0
 
     def __init__(self, max_entries: int = 8192):
         if max_entries < 1:
             raise ValueError("max_entries must be positive")
         self.max_entries = max_entries
+        self._max_generations = max(max_entries * 4, 32768)
         self._entries: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+        self._generations: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._evict_seq = 0
+        self._floor_seq = 0
+
+    def generation(self, user_id: str, key: str) -> int:
+        return self._generations.get((user_id, key), self._floor_seq)
 
     def get(self, user_id: str, key: str) -> dict | None:
         # Resolve the clock through the original module so overrides still apply.
@@ -31,24 +45,36 @@ class QuoteCache:
             quote["cached_public"] = replace(public, cache_hit=True)
         return quote
 
-    # Unleased browse quotes can be promoted on another worker process; bound
-    # process-local L1 staleness to 15s while keeping full 3h L1 for immutable
-    # confirmed leases (`leased_at IS NOT NULL`).
-    UNLEASED_L1_TTL_SECONDS = 15.0
+    def evict(self, user_id: str, key: str) -> int:
+        cache_key = (user_id, key)
+        self._entries.pop(cache_key, None)
+        self._evict_seq += 1
+        self._generations[cache_key] = self._evict_seq
+        self._generations.move_to_end(cache_key)
+        if len(self._generations) > self._max_generations:
+            _, dropped_seq = self._generations.popitem(last=False)
+            if dropped_seq > self._floor_seq:
+                self._floor_seq = dropped_seq
+        return self._evict_seq
 
-    def evict(self, user_id: str, key: str) -> None:
-        self._entries.pop((user_id, key), None)
-
-    def put(self, user_id: str, row: dict, started_at: float) -> None:
+    def put(
+        self,
+        user_id: str,
+        row: dict,
+        started_at: float,
+        *,
+        expected_generation: int | None = None,
+    ) -> None:
         from ..quotes import monotonic
 
-        key = (user_id, row["target_key"])
-        if row.get("consumed_at") is not None:
-            self._entries.pop(key, None)
+        target_key = row["target_key"]
+        key = (user_id, target_key)
+        if row.get("consumed_at") is not None or row.get("leased_at") is not None:
+            self.evict(user_id, target_key)
             return
-        ttl = row["remaining_seconds"]
-        if row.get("leased_at") is None:
-            ttl = min(ttl, self.UNLEASED_L1_TTL_SECONDS)
+        if expected_generation is not None and self.generation(user_id, target_key) != expected_generation:
+            return
+        ttl = min(row["remaining_seconds"], self.UNLEASED_L1_TTL_SECONDS)
         deadline = started_at + ttl
         if deadline <= monotonic():
             return
@@ -59,10 +85,7 @@ class QuoteCache:
                 prev.get("quote_id") is not None
                 and prev.get("quote_id") == row.get("quote_id")
             )
-            if same_quote:
-                if prev.get("leased_at") is not None and row.get("leased_at") is None:
-                    return
-            elif prev["locked_at"] > row["locked_at"]:
+            if not same_quote and prev["locked_at"] > row["locked_at"]:
                 return
         self._entries[key] = (deadline, row)
         self._entries.move_to_end(key)

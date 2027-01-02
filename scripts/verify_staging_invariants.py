@@ -72,14 +72,19 @@ async def quote(client, node, **signals):
 async def verify_lock(dsn):
     async with service(dsn) as (app, client):
         app.state.quote_cache = QuoteCache(max_entries=1)
-        locked = await quote(client, "root", difficulty="hard", stalled_hours=48)
-        duration = datetime.fromisoformat(locked["expires_at"]) - datetime.fromisoformat(locked["locked_at"])
+        browsed = await quote(client, "root", difficulty="hard", stalled_hours=48)
+        duration = datetime.fromisoformat(browsed["expires_at"]) - datetime.fromisoformat(browsed["locked_at"])
         check(duration == timedelta(hours=3), "Incorrect quote duration")
         await quote(client, "evict")
         check(app.state.quote_cache.get("github:1", "node:task:root") is None, "L1 eviction failed")
+        expected_browse = {**browsed, "cache_hit": True}
+        check(await quote(client, "root") == expected_browse, "Browse quote changed on L1 eviction")
+        locked = await quote(client, "root", difficulty="hard", stalled_hours=48, lease_confirmed=True)
+        check(locked["quote_id"] == browsed["quote_id"]
+              and locked["quoted_score"] == browsed["quoted_score"], "Promotion changed stable quote")
         await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
         expected = {**locked, "cache_hit": True}
-        check(await quote(client, "root") == expected, "Lock changed on L1 eviction")
+        check(await quote(client, "root") == expected, "Lock changed after policy switch")
     async with service(dsn) as (_, client):
         check(await quote(client, "root") == expected, "Lock changed on restart")
         award = await post(client, "/v1/claims", proof("root"))
