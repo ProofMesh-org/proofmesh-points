@@ -40,6 +40,7 @@ from .claims_lib.receipts import (
 )
 from .claims_lib.settlement import reverse_credit, settle
 from .claims_lib.storage import balance, lock_name
+from .db import acquire_conn
 from .events import emit
 from .experiments import (
     Pricing,
@@ -87,7 +88,7 @@ async def submit_claim(
 ):
     started = perf_counter()
     try:
-        async with request.app.state.pool.acquire() as conn, conn.transaction():
+        async with acquire_conn(request.app.state.pool, timeout=5) as conn, conn.transaction():
             response, pool_id, circuit_open, created_at = await settle(
                 conn, claim,
                 max_retryable_future_skew_secs=request.app.state.settings.max_retryable_future_skew_secs,

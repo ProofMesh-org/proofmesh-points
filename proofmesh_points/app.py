@@ -79,6 +79,10 @@ def create_app(
     async def invalid_request(request: Request, exc: RequestValidationError):
         return JSONResponse({"detail": "invalid_request"}, status_code=422)
 
+    @api.exception_handler(TimeoutError)
+    async def pool_timeout(request: Request, exc: TimeoutError):
+        return JSONResponse({"detail": "database_pool_timeout"}, status_code=503)
+
     @api.get("/v1/health")
     async def health(request: Request):
         async with request.app.state.pool.acquire(timeout=2) as conn:
