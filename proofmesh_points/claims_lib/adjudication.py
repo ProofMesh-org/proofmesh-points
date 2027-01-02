@@ -132,8 +132,10 @@ async def adjudicate(
         else:
             pool = await read_pool(conn, pool_id)
             theta = float(pool.thermostat_coeff)
-            if settled_at is not None and (now - settled_at).total_seconds() > 120:
-                theta = min(theta, 1.0)
+            if settled_at is not None:
+                pricing_now = await database_now(conn)
+                if (pricing_now - settled_at).total_seconds() > 120:
+                    theta = min(theta, 1.0)
             pricing, = await price_batch(conn, [target], claim.user_id,
                                          member_login=claim.member_login,
                                          theta=theta, config=config)
@@ -156,7 +158,15 @@ async def adjudicate(
             if delta > 0:
                 try:
                     async with conn.transaction():
-                        if not leased_quote:
+                        # Only an active, unexpired leased row in score_quotes is already
+                        # counted inside outstanding_experiment_delta(); expired/historical
+                        # locks and unleased/unquoted claims must respect active reservations.
+                        currently_reserved = (
+                            leased_quote
+                            and not historical
+                            and quote["expires_at"] > await database_now(conn)
+                        )
+                        if not currently_reserved:
                             experiment = await read_pool(conn, "experiment_pool", for_update=True)
                             outstanding = await outstanding_experiment_delta(conn)
                             if experiment.available_balance - outstanding < delta:
@@ -198,6 +208,9 @@ async def adjudicate(
                     member_login=claim.member_login, theta=theta, config=config, awarded_score=awarded,
                 )
     except InsufficientFunds:
+        if circuit_open and not experiment_shortfall:
+            emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
+                 decision_code="EXPERIMENT_POOL_BUDGET")
         await _raise_pool_shortfall(
             conn,
             pool_id=pool_id,

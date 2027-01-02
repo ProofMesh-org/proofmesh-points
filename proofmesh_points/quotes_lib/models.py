@@ -154,7 +154,7 @@ def public_quote(row: dict, *, cache_hit: bool) -> PublicQuote:
         reward_tier=row["reward_tier"],
         reward_badge=("健康验证机待机奖励预估" if estimated_uptime
                       else REWARD_BADGES[row["reward_tier"]]),
-        quote_id=row["quote_id"], locked_at=row["locked_at"], expires_at=row["expires_at"],
+        quote_id=row["quote_id"], locked_at=row.get("leased_at") or row["locked_at"], expires_at=row["expires_at"],
         cache_hit=cache_hit,
         score_hint="estimated_per_30m_window" if estimated_uptime else None,
     )

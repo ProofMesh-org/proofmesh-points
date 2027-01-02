@@ -115,15 +115,17 @@ async def _promote_leased_quotes(
     for key, current, signal_json in zip(promote_keys, current_prices, signals, strict=True):
         old = rows[key]
         old_score = old["quoted_score"]
-        old_delta = old["experiment_delta"]
-        old_policy = old["policy_id"]
         new_score = min(old_score, current.score)
         new_baseline = current.baseline_score
-        new_delta = min(old_delta, max(Decimal(0), new_score - new_baseline))
-        new_policy = (
-            old_policy if new_delta > 0
-            else ("legacy_v1" if current.policy == "legacy_v1" else old_policy)
+        # Price stays capped at min(old_score, current.score) (anti-call-option),
+        # while funding attribution (experiment_delta & policy) strictly follows
+        # the live policy so policy switches cannot shift experiment premiums
+        # onto solve_pool or falsely downgrade global policies.
+        new_delta = min(
+            current.experiment_delta,
+            max(Decimal(0), new_score - new_baseline),
         )
+        new_policy = current.policy
         old_theta = old.get("pricing_theta")
         new_theta = (
             float(theta)
@@ -171,7 +173,14 @@ async def _promote_leased_quotes(
         [item.pricing_theta for item in promoted],
     )
     if len(updated_rows) != len(promoted):
-        raise HTTPException(503, "Quote expired during promotion. Retry the request.")
+        raise HTTPException(
+            503,
+            {
+                "code": "QUOTE_EXPIRED_DURING_PROMOTION",
+                "retryable": True,
+                "message": "Quote expired during promotion. Retry the request.",
+            },
+        )
     for updated in updated_rows:
         rows[updated["target_key"]] = dict(updated)
     return fallbacks
@@ -315,7 +324,29 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                         key = row["target_key"]
                         rows[key], layers[key] = dict(row), "PG"
                     if any(key not in rows for key in unresolved):
-                        raise HTTPException(503, "Quote expired during renewal. Retry the request.")
+                        raise HTTPException(
+                            503,
+                            {
+                                "code": "QUOTE_EXPIRED_DURING_RENEWAL",
+                                "retryable": True,
+                                "message": "Quote expired during renewal. Retry the request.",
+                            },
+                        )
+            consumed_leased = [
+                key for key in targets
+                if key in lease_keys and layers.get(key) == "PG"
+                and rows[key]["consumed_at"] is not None
+            ]
+            if consumed_leased:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "QUOTE_ALREADY_CONSUMED",
+                        "retryable": False,
+                        "target_keys": consumed_leased,
+                        "message": "Quote already consumed for this target.",
+                    },
+                )
             promote_keys = [
                 key for key in targets
                 if key in lease_keys and layers.get(key) == "PG"
@@ -341,7 +372,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
         row, layer = rows[key], layers[key]
         metrics[layer, row["policy_id"]] += 1
         result.append(row["cached_public"])
-    latest = max(rows.values(), key=lambda row: row["locked_at"])
+    latest = max(rows.values(), key=lambda row: row.get("leased_at") or row["locked_at"])
     elapsed_ms = (perf_counter() - started) * 1000
     if experiment_fallbacks:
         emit("points.experiment.circuit_breaker", pool_id="experiment_pool",

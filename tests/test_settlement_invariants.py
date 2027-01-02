@@ -890,7 +890,10 @@ async def test_promotion_expiry_race_returns_503_and_updates_pricing_inputs(api,
         "targets": [{"target_key": "node:task:promo-race", "lease_confirmed": True}],
     })
     assert reply.status_code == 503
-    assert "expired during promotion" in reply.json()["detail"].lower()
+    detail = reply.json()["detail"]
+    assert detail["code"] == "QUOTE_EXPIRED_DURING_PROMOTION"
+    assert detail["retryable"] is True
+    assert "expired during promotion" in detail["message"].lower()
 
 
 async def test_unleased_browse_quote_cannot_spend_solve_pool_overdraft_reserve(api):
@@ -913,3 +916,190 @@ async def test_unleased_browse_quote_cannot_spend_solve_pool_overdraft_reserve(a
         "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'solve_pool'"
     ) == Decimal("-100")
     assert await pool.fetchval("SELECT count(*) FROM pm_points.claim_decisions") == 0
+
+
+async def test_promotion_cross_policy_switch_enforces_current_experiment_funding(api):
+    client, pool = api
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = 6500, refill_per_hour = 0 WHERE pool_id = 'solve_pool'"
+    )
+    # 1. Global Boost (experiment_delta=0) -> switch to Global Legacy + Alice in Boost cohort with empty experiment_pool.
+    browsed_global = await quote(client, "cross-g2c", lease_confirmed=False)
+    assert browsed_global["quoted_score"] == 8.24
+
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice"], "policy": "boost_dynamic_v1"}],
+        "pool_adjustments": [{"pool_id": "experiment_pool", "delta": -1000, "refill_per_hour": 0}],
+    })
+    promoted_g2c = await quote(client, "cross-g2c", lease_confirmed=True)
+    # Must NOT shift 2.24 experiment premium onto solve_pool; empty experiment_pool downgrades to legacy 6.00!
+    assert promoted_g2c["quoted_score"] == 6.00
+    row = await pool.fetchrow(
+        "SELECT policy_id, experiment_delta FROM pm_points.score_quotes WHERE quote_id = $1",
+        promoted_g2c["quote_id"],
+    )
+    assert row["policy_id"] == "legacy_v1" and row["experiment_delta"] == Decimal("0")
+
+    # 2. Reverse direction: Cohort Boost (experiment_delta=2.24) -> switch to Global Boost with empty experiment_pool.
+    await post(client, "/admin/v1/policy", {
+        "pool_adjustments": [{"pool_id": "experiment_pool", "delta": 1000, "refill_per_hour": 0}],
+    })
+    browsed_cohort = await quote(client, "cross-c2g", lease_confirmed=False)
+    assert browsed_cohort["quoted_score"] == 8.24
+
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "boost_dynamic_v1",
+        "cohorts": [],
+        "pool_adjustments": [{"pool_id": "experiment_pool", "delta": -1000, "refill_per_hour": 0}],
+    })
+    promoted_c2g = await quote(client, "cross-c2g", lease_confirmed=True)
+    # Global Boost has experiment_delta=0; must NOT falsely downgrade to 6.00!
+    assert promoted_c2g["quoted_score"] == 8.24
+    row2 = await pool.fetchrow(
+        "SELECT policy_id, experiment_delta FROM pm_points.score_quotes WHERE quote_id = $1",
+        promoted_c2g["quote_id"],
+    )
+    assert row2["policy_id"] == "boost_dynamic_v1" and row2["experiment_delta"] == Decimal("0")
+
+
+async def test_unleased_l1_cache_expires_shortly_while_leased_keeps_full_window(api, monkeypatch):
+    client, _ = api
+    from proofmesh_points import quotes as quotes_mod
+    now_mono = [1000.0]
+    monkeypatch.setattr(quotes_mod, "monotonic", lambda: now_mono[0])
+
+    # Unleased browse enters L1 with short TTL (<= 15s) to bound multi-worker staleness.
+    q_browse = await quote(client, "ttl-browse", lease_confirmed=False)
+    assert q_browse["cache_hit"] is False
+    now_mono[0] += 5.0
+    hit_5s = await quote(client, "ttl-browse", lease_confirmed=False)
+    assert hit_5s["cache_hit"] is True
+    now_mono[0] += 15.0  # total +20s > 15s unleased TTL -> must miss L1 and refresh from PG
+    miss_20s = await quote(client, "ttl-browse", lease_confirmed=False)
+    assert miss_20s["quote_id"] == q_browse["quote_id"]
+
+    # Confirmed leased quote keeps full 3h L1 window (immutable until expiry).
+    q_leased = await quote(client, "ttl-leased", lease_confirmed=True)
+    # Inspect cache directly via a non-leased read at +120s -> still L1 hit!
+    now_mono[0] += 120.0
+    hit_120s = await quote(client, "ttl-leased", lease_confirmed=False)
+    assert hit_120s["quote_id"] == q_leased["quote_id"]
+    assert hit_120s["cache_hit"] is True
+    # Confirm unleased cache entry was actually expired from L1 at +20s (tested directly on QuoteCache).
+    from proofmesh_points.quotes_lib.cache import QuoteCache
+    c = QuoteCache()
+    t0 = 2000.0
+    monkeypatch.setattr(quotes_mod, "monotonic", lambda: t0)
+    c.put("u1", {"target_key": "node:t:a", "quote_id": "q1", "locked_at": datetime.now(UTC), "leased_at": None, "remaining_seconds": 10800.0}, t0)
+    monkeypatch.setattr(quotes_mod, "monotonic", lambda: t0 + 16.0)
+    assert c.get("u1", "node:t:a") is None
+
+
+async def test_delayed_unquoted_theta_uses_post_lock_db_clock(api, monkeypatch):
+    client, pool = api
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = 6500, refill_per_hour = 0 WHERE pool_id = 'solve_pool'"
+    )
+    from proofmesh_points.claims_lib import adjudication as adj_mod
+    db_now = await pool.fetchval("SELECT clock_timestamp()")
+    settled_ts = (db_now - timedelta(seconds=119)).timestamp()
+
+    # First call (pre-lock future-skew check) returns db_now (119s elapsed);
+    # second call (post-lock pricing check) returns db_now + 3s (122s elapsed -> MUST cap theta <= 1.0!).
+    calls = {"n": 0}
+    async def advancing_db_now(conn):
+        calls["n"] += 1
+        return db_now if calls["n"] == 1 else db_now + timedelta(seconds=3)
+
+    monkeypatch.setattr(adj_mod, "database_now", advancing_db_now)
+    claim = proof("post-lock-120s", parent_author="alice", settled_at=settled_ts)
+    award = await post(client, "/v1/claims", claim)
+    assert award["granted"] is True
+    # At theta<=1.0, self-split normal proof = 3.39 (NOT 5.09 at theta=1.5!).
+    assert award["awarded_score"] == 3.39
+
+
+async def test_expired_historical_leased_quote_does_not_steal_active_experiment_reservation(api):
+    client, pool = api
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice", "bob"], "policy": "boost_dynamic_v1"}],
+        "pool_adjustments": [{"pool_id": "experiment_pool", "delta": -995, "refill_per_hour": 0}],
+    })
+    # experiment_pool now has 5.00 available. Alice locks a normal quote (score 8.24, baseline 6.00, delta 2.24).
+    alice_q = await quote(client, "hist-exp-alice", lease_confirmed=True)
+    assert alice_q["quoted_score"] == 8.24
+    # Proof settled within Alice's 3h window, but outbox delivery is delayed past expiry.
+    settled_ts = (await pool.fetchval("SELECT clock_timestamp()")).timestamp()
+    await pool.execute("""
+        UPDATE pm_points.score_quotes
+        SET locked_at = clock_timestamp() - interval '4 hours',
+            leased_at = clock_timestamp() - interval '4 hours',
+            expires_at = clock_timestamp() - interval '1 hour'
+        WHERE quote_id = $1
+    """, alice_q["quote_id"])
+    # Move settled_at into Alice's historical valid window (3h ago).
+    settled_ts = (await pool.fetchval("SELECT clock_timestamp() - interval '3 hours'")).timestamp()
+
+    # Now Alice's expired quote no longer counts in outstanding_experiment_delta; Bob locks 2 quotes (4.48 of 5.00).
+    await post(client, "/v1/quotes", {
+        "user_id": "github:bob", "member_login": "bob",
+        "targets": [
+            {"target_key": "node:task:bob-res-1", "lease_confirmed": True},
+            {"target_key": "node:task:bob-res-2", "lease_confirmed": True},
+        ],
+    })
+    # Only 5.00 - 4.48 = 0.52 unreserved in experiment_pool < 2.24 needed by Alice's expired quote!
+    # Alice's delayed claim MUST return 429 (preserving her lock AND Bob's active reservation!).
+    reply = await client.post("/v1/claims", json=proof("hist-exp-alice", settled_at=settled_ts))
+    assert reply.status_code == 429
+    assert reply.json()["detail"]["pool_id"] == "experiment_pool"
+    assert await pool.fetchval(
+        "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'experiment_pool'"
+    ) == Decimal("5")
+
+
+async def test_consumed_quote_rejects_reconfirm_with_409_and_dual_shortfall_emits_cb_and_public_3h_window(api, capsys):
+    client, pool = api
+    # 1. m-01: Promoted quote exposes 3h window (expires_at - locked_at == 3h) even when browsed 2h earlier!
+    browsed = await quote(client, "win-3h", lease_confirmed=False)
+    await pool.execute("""
+        UPDATE pm_points.score_quotes
+        SET locked_at = clock_timestamp() - interval '2 hours',
+            expires_at = clock_timestamp() + interval '1 hour'
+        WHERE quote_id = $1
+    """, browsed["quote_id"])
+    promoted = await quote(client, "win-3h", lease_confirmed=True)
+    dur = datetime.fromisoformat(promoted["expires_at"]) - datetime.fromisoformat(promoted["locked_at"])
+    assert dur == timedelta(hours=3)
+
+    # 2. M-04: After quote is consumed by settlement, lease_confirmed=True MUST return 409 QUOTE_ALREADY_CONSUMED!
+    award = await post(client, "/v1/claims", proof("win-3h"))
+    assert award["granted"] is True
+    reconfirm = await client.post("/v1/quotes", json={
+        "user_id": "github:1", "member_login": "alice",
+        "targets": [{"target_key": "node:task:win-3h", "lease_confirmed": True}],
+    })
+    assert reconfirm.status_code == 409
+    assert reconfirm.json()["detail"]["code"] == "QUOTE_ALREADY_CONSUMED"
+
+    # 3. m-03: Dual shortfall (unquoted experiment fallback -> solve_pool insufficient) still emits experiment circuit_breaker!
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice"], "policy": "boost_dynamic_v1"}],
+        "pool_adjustments": [
+            {"pool_id": "experiment_pool", "delta": -1000, "refill_per_hour": 0},
+        ],
+    })
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = -100, refill_per_hour = 0 WHERE pool_id = 'solve_pool'"
+    )
+    assert flush()
+    capsys.readouterr()
+    dual = await client.post("/v1/claims", json={**proof("dual-shortfall-node", stalled_hours=72, blocked_descendants=5), "difficulty": "hard"})
+    assert dual.status_code == 429
+    assert dual.json()["detail"]["pool_id"] == "solve_pool"
+    assert flush()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(e.get("event") == "points.experiment.circuit_breaker" for e in events)

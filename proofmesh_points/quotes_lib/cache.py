@@ -31,11 +31,22 @@ class QuoteCache:
             quote["cached_public"] = replace(public, cache_hit=True)
         return quote
 
+    # Unleased browse quotes can be promoted on another worker process; bound
+    # process-local L1 staleness to 15s while keeping full 3h L1 for immutable
+    # confirmed leases (`leased_at IS NOT NULL`).
+    UNLEASED_L1_TTL_SECONDS = 15.0
+
     def put(self, user_id: str, row: dict, started_at: float) -> None:
         from ..quotes import monotonic
 
         key = (user_id, row["target_key"])
-        deadline = started_at + row["remaining_seconds"]
+        if row.get("consumed_at") is not None:
+            self._entries.pop(key, None)
+            return
+        ttl = row["remaining_seconds"]
+        if row.get("leased_at") is None:
+            ttl = min(ttl, self.UNLEASED_L1_TTL_SECONDS)
+        deadline = started_at + ttl
         if deadline <= monotonic():
             return
         existing = self._entries.get(key)
