@@ -11,6 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from .db import acquire_conn
 from .experiments import DEFAULT_SERIES_LIMIT, MAX_SERIES_LIMIT, experiment_summary, validate_experiments
 from .pools import AdjustmentConflict, admin_adjustment, read_pool
 from .quotes import active_quote_exposure
@@ -57,7 +58,7 @@ async def ledger(conn, pool_id: str | None, limit: int, hours: int | None) -> li
 
 @router.get("/pools")
 async def get_pools(request: Request):
-    async with request.app.state.pool.acquire(timeout=5) as conn:
+    async with acquire_conn(request.app.state.pool, timeout=5) as conn:
         exposure = await active_quote_exposure(conn)
         pools = []
         for pool_id in ("solve_pool", "compute_pool", "experiment_pool"):
@@ -74,7 +75,7 @@ async def get_pools(request: Request):
 @router.get("/pools/{pool_id}/ledger")
 async def pool_ledger(request: Request, pool_id: PoolId, limit: int = Query(100, ge=1, le=250),
                       hours: int | None = Query(None, ge=1, le=720)):
-    async with request.app.state.pool.acquire(timeout=5) as conn:
+    async with acquire_conn(request.app.state.pool, timeout=5) as conn:
         entries = await ledger(conn, pool_id, limit, hours)
         history = []
         if hours:
@@ -114,7 +115,7 @@ def _bounded_response(payload):
 
 @router.get("/experiments")
 async def get_experiments(request: Request, limit: int = Query(DEFAULT_SERIES_LIMIT, ge=1, le=MAX_SERIES_LIMIT)):
-    async with request.app.state.pool.acquire(timeout=5) as conn:
+    async with acquire_conn(request.app.state.pool, timeout=5) as conn:
         return _bounded_response({**await policy_settings(conn), **await experiment_summary(conn, limit=limit)})
 
 
@@ -124,7 +125,7 @@ async def update_policy(request: Request, patch: PolicyPatch):
     if len(adjustments) != len(patch.pool_adjustments):
         raise HTTPException(status_code=422, detail="Duplicate pool adjustment")
     try:
-        async with request.app.state.pool.acquire(timeout=5) as conn, conn.transaction():
+        async with acquire_conn(request.app.state.pool, timeout=5) as conn, conn.transaction():
             row = await policy_settings(conn, for_update=True)
             epoch = row["policy_epoch"]
             if patch.expected_policy_epoch is not None and patch.expected_policy_epoch != epoch:

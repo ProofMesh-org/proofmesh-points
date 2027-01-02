@@ -5,6 +5,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import StringConstraints
 
+from .db import acquire_conn
 from .quotes import PUBLIC_HIGHLIGHTS
 
 router = APIRouter()
@@ -32,7 +33,7 @@ def format_markdown(members: list[dict]) -> str:
 
 @router.get("/v1/leaderboard")
 async def leaderboard(request: Request):
-    async with request.app.state.pool.acquire(timeout=2) as conn:
+    async with acquire_conn(request.app.state.pool, timeout=2) as conn:
         rows = await conn.fetch(
             """SELECT user_id, member_login, total_score, solve_score, compute_score,
                       verified_leaves, accepted_decompositions
@@ -67,7 +68,7 @@ def extra_leases(score) -> int:
 
 @router.get("/v1/members/{user_id}/quota-snapshot")
 async def quota_snapshot(request: Request, user_id: str):
-    async with request.app.state.pool.acquire(timeout=2) as conn:
+    async with acquire_conn(request.app.state.pool, timeout=2) as conn:
         row = await conn.fetchrow(
             """SELECT user_id,total_score,solve_score,compute_score,updated_at
                FROM pm_points.member_balances WHERE user_id=$1""",
@@ -120,7 +121,7 @@ async def host_quota_snapshot(
     """Include penalties only in the authenticated Host snapshot."""
     if member_login and after:
         raise HTTPException(422, "Choose either a login batch or a page cursor")
-    async with request.app.state.pool.acquire(timeout=2) as conn:
+    async with acquire_conn(request.app.state.pool, timeout=2) as conn:
         if member_login:
             rows = await conn.fetch(_BATCH_QUOTA, member_login)
         else:
