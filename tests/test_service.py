@@ -149,14 +149,15 @@ async def test_materialized_leaderboard_counts_and_perf_indexes(api):
         "idx_experiment_evaluations_claim_policy_time",
     }.issubset(indexes)
 
+    task_id = f"mat-{uuid4().hex}"
     proof_claim = {
         "claim_type": "PROOF_SOLVED",
         "idempotency_key": f"mat-proof-{uuid4().hex}",
         "user_id": "mat-alice",
         "member_login": "mat-alice",
-        "target_key": f"node:mat-{uuid4().hex}:leaf1",
+        "target_key": f"node:{task_id}:leaf1",
         "evidence": {
-            "task_id": "mat-task",
+            "task_id": task_id,
             "node_id": "leaf1",
             "verifier_verdict": "VERIFIED",
             "difficulty": "normal",
@@ -170,9 +171,9 @@ async def test_materialized_leaderboard_counts_and_perf_indexes(api):
         "idempotency_key": f"mat-decomp-{uuid4().hex}",
         "user_id": "mat-alice",
         "member_login": "mat-alice",
-        "target_key": f"node:mat-{uuid4().hex}:root",
+        "target_key": f"node:{task_id}:root",
         "evidence": {
-            "task_id": "mat-task",
+            "task_id": task_id,
             "node_id": "root",
             "verifier_verdict": "ACCEPTED",
             "verified_leaf": True,

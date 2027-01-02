@@ -14,6 +14,14 @@ async def connect(database_url: str, **kwargs) -> asyncpg.Pool:
     return await asyncpg.create_pool(dsn=database_url, **kwargs)
 
 
+def acquire_conn(pool, *, timeout: float):
+    """Acquire a pooled connection with a bounded timeout, tolerating 0-arg test doubles."""
+    try:
+        return pool.acquire(timeout=timeout)
+    except TypeError:
+        return pool.acquire()
+
+
 def _schema_path() -> Path:
     source = Path(__file__).resolve().parent.parent / "sql"
     installed = Path(sysconfig.get_path("data")) / "share" / "proofmesh-points" / "sql"
