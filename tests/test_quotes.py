@@ -7,9 +7,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI
 
 from proofmesh_points import db, quotes
+from proofmesh_points.app import create_app
 
 
 def test_l1_cache_uses_database_remaining_time_and_lru(monkeypatch):
@@ -40,18 +40,81 @@ def test_public_policy_hides_pricing_parameters():
     policy = asyncio.run(quotes.public_incentives())
     assert set(policy) == {"headline", "lock_window_hours", "highlights"}
     assert policy["lock_window_hours"] == 3
+    assert "查分即锁定" not in policy["headline"]
     assert {item["badge"] for item in policy["highlights"]} == {
         "STALLED_BOUNTY", "PRICE_LOCK_3H", "DECOMP_SHARE", "VERIFIER_UPTIME", "QUOTA_UNLOCK",
     }
     assert all(set(item) == {"badge", "title", "summary"} for item in policy["highlights"])
+    price_lock = next(item for item in policy["highlights"] if item["badge"] == "PRICE_LOCK_3H")
+    assert "查询或认领可锁定" not in price_lock["summary"]
+    assert "确认认领" in price_lock["summary"]
 
 
-def make_client(pool):
-    app = FastAPI()
+def test_quote_badges_and_banner_distinguish_unleased_preview_from_confirmed_3h_lock():
+    assert "3h 锁价悬赏已激活" not in quotes.INCENTIVE_BANNER
+    assert "HIGH_BOUNTY" in quotes.INCENTIVE_BANNER
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    for tier in ("HIGH_BOUNTY", "BOOSTED", "STANDARD"):
+        base_row = {
+            "target_key": f"node:t:{tier}",
+            "quoted_score": Decimal("10.00"),
+            "reward_tier": tier,
+            "policy_id": "boost_dynamic_v1",
+            "quote_id": f"qt_{tier}",
+            "locked_at": now,
+            "expires_at": now,
+        }
+        preview = quotes.public_quote({**base_row, "leased_at": None}, cache_hit=False)
+        assert "(3h锁价)" not in preview.reward_badge
+        assert "3h 锁价悬赏" not in preview.reward_badge
+        assert "预估" in preview.reward_badge
+
+        confirmed = quotes.public_quote({**base_row, "leased_at": now}, cache_hit=False)
+        assert confirmed.reward_badge == quotes.REWARD_BADGES[tier]
+        assert confirmed.reward_badge != preview.reward_badge
+
+    uptime = quotes.public_quote({
+        "target_key": "uptime:w1",
+        "quoted_score": Decimal("3.50"),
+        "reward_tier": "STANDARD",
+        "policy_id": "verifier_slice_v1",
+        "quote_id": "qt_up",
+        "locked_at": now,
+        "expires_at": now,
+        "leased_at": None,
+    }, cache_hit=False)
+    assert uptime.reward_badge == "健康验证机待机奖励预估"
+
+
+def make_client(pool, *, authenticated: bool = True):
+    token = "test-quotes-token"
+    app = create_app(service_token=token)
     app.state.pool = pool
     app.state.quote_cache = quotes.QuoteCache()
-    app.include_router(quotes.router)
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://points")
+    app.state.service_token = token
+    headers = {"Authorization": f"Bearer {token}"} if authenticated else {}
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://points", headers=headers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_quotes_require_service_token_while_public_policy_stays_open():
+    async with make_client(None, authenticated=False) as client:
+        public = await client.get("/v1/incentive-policy-public")
+        assert public.status_code == 200
+        assert public.json()["lock_window_hours"] == 3
+
+        body = {"user_id": "alice", "targets": [{"target_key": "node:t:n"}]}
+        params = {"user_id": "alice", "target_keys": "node:t:n"}
+        assert (await client.post("/v1/quotes", json=body)).status_code == 401
+        assert (await client.post(
+            "/v1/quotes", json=body, headers={"Authorization": "Bearer wrong"},
+        )).status_code == 401
+        assert (await client.get("/v1/quotes", params=params)).status_code == 401
+        assert (await client.get(
+            "/v1/quotes", params=params, headers={"X-Points-Token": "wrong"},
+        )).status_code == 401
 
 
 @pytest.mark.asyncio

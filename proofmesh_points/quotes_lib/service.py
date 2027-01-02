@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter
+from dataclasses import dataclass
 from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 from time import perf_counter
@@ -12,16 +13,208 @@ from fastapi import HTTPException
 
 from ..experiments import Pricing
 from .cache import QuoteCache
-from .models import LOCK_HOURS, QuoteRequest, QuoteResponse, public_quote
+from .models import LOCK_HOURS, QuoteRequest, QuoteResponse, QuoteTarget, public_quote
 from .pricing import pricing_inputs, reward_tier
 from .storage import (
     INSERT_NEW,
     INSERT_SHARED,
+    PROMOTE_QUOTES,
     READ_QUOTES,
     UPSERT,
     lock_quote_user,
     outstanding_experiment_delta,
 )
+
+
+@dataclass(slots=True)
+class PromotedQuote:
+    """Authoritative terms computed when promoting a browse quote to a lease lock."""
+
+    target_key: str
+    quote_id: str
+    quoted_score: Decimal
+    legacy_baseline: Decimal
+    experiment_delta: Decimal
+    policy_id: str
+    policy_epoch: str
+    pricing_inputs: str | None
+    pricing_theta: float
+
+
+def _target_pricing_data(target: QuoteTarget) -> dict:
+    data = target.model_dump(exclude_none=True, exclude_defaults=True)
+    if target.target_type == "decomposition":
+        # Descendant shares settle separately and never use this lock.
+        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED", verified_leaf=False)
+    return data
+
+
+def _downgrade_to_legacy(price: Pricing) -> Pricing:
+    return Pricing(
+        score=price.baseline_score,
+        baseline_score=price.baseline_score,
+        experiment_delta=Decimal(0),
+        policy="legacy_v1",
+        epoch=price.epoch,
+    )
+
+
+def _raise_if_consumed_leased(
+    cache: QuoteCache,
+    user_id: str,
+    targets: dict,
+    lease_keys: set[str],
+    consumed_keys: set[str],
+) -> None:
+    consumed_leased = [
+        key for key in targets
+        if key in lease_keys and key in consumed_keys
+    ]
+    if not consumed_leased:
+        return
+    for key in consumed_keys:
+        cache.evict(user_id, key)
+    raise HTTPException(
+        409,
+        {
+            "code": "QUOTE_ALREADY_CONSUMED",
+            "retryable": False,
+            "target_keys": consumed_leased,
+            "message": "Quote already consumed for this target.",
+        },
+    )
+
+
+async def _cap_experiment_headroom(
+    conn: asyncpg.Connection,
+    prices: list[Pricing],
+    leased_flags: list[bool],
+    *,
+    read_pool,
+) -> int:
+    """Reserve experiment headroom for leased targets first; browse targets inspect without reserving."""
+    if not any(price.experiment_delta > 0 for price in prices):
+        return 0
+    lock_experiment = any(
+        leased and price.experiment_delta > 0
+        for leased, price in zip(leased_flags, prices, strict=True)
+    )
+    experiment = await read_pool(conn, "experiment_pool", for_update=lock_experiment)
+    headroom = experiment.available_balance - await outstanding_experiment_delta(conn)
+    fallbacks = 0
+    for index, (leased, price) in enumerate(zip(leased_flags, prices, strict=True)):
+        if not leased or price.experiment_delta <= 0:
+            continue
+        if price.experiment_delta <= headroom:
+            headroom -= price.experiment_delta
+        else:
+            fallbacks += 1
+            prices[index] = _downgrade_to_legacy(price)
+    for index, (leased, price) in enumerate(zip(leased_flags, prices, strict=True)):
+        if leased or price.experiment_delta <= 0:
+            continue
+        if price.experiment_delta > headroom:
+            fallbacks += 1
+            prices[index] = _downgrade_to_legacy(price)
+    return fallbacks
+
+
+async def _promote_leased_quotes(
+    conn: asyncpg.Connection,
+    query: QuoteRequest,
+    targets: dict,
+    rows: dict[str, dict],
+    promote_keys: list[str],
+    *,
+    config,
+    theta: Decimal,
+    price_batch,
+    read_pool,
+) -> int:
+    """Promote existing unleased browse rows to 3h lease locks with anti-call-option pricing."""
+    promote_data = [_target_pricing_data(targets[key]) for key in promote_keys]
+    current_prices = await price_batch(
+        conn, promote_data, query.user_id,
+        member_login=query.member_login,
+        user_features=query.user_features,
+        theta=float(theta),
+        config=config,
+    )
+    signals = pricing_inputs(promote_data, query.user_features) or [None] * len(promote_keys)
+    promoted_prices: list[Pricing] = []
+    promoted: list[PromotedQuote] = []
+    for key, current, signal_json in zip(promote_keys, current_prices, signals, strict=True):
+        old = rows[key]
+        old_score = old["quoted_score"]
+        new_score = min(old_score, current.score)
+        new_baseline = current.baseline_score
+        # Price stays capped at min(old_score, current.score) (anti-call-option),
+        # while funding attribution (experiment_delta & policy) strictly follows
+        # the live policy so policy switches cannot shift experiment premiums
+        # onto solve_pool or falsely downgrade global policies.
+        new_delta = min(
+            current.experiment_delta,
+            max(Decimal(0), new_score - new_baseline),
+        )
+        new_policy = current.policy
+        old_theta = old.get("pricing_theta")
+        new_theta = (
+            float(theta)
+            if old_theta is None or new_score < old_score
+            else min(float(old_theta), float(theta))
+        )
+        promoted_prices.append(Pricing(
+            score=new_score,
+            baseline_score=new_baseline,
+            experiment_delta=new_delta,
+            policy=new_policy,
+            epoch=config.epoch,
+        ))
+        promoted.append(PromotedQuote(
+            target_key=key,
+            quote_id=old["quote_id"],
+            quoted_score=new_score,
+            legacy_baseline=new_baseline,
+            experiment_delta=new_delta,
+            policy_id=new_policy,
+            policy_epoch=config.epoch,
+            pricing_inputs=signal_json,
+            pricing_theta=new_theta,
+        ))
+
+    fallbacks = await _cap_experiment_headroom(
+        conn, promoted_prices, [True] * len(promoted_prices), read_pool=read_pool,
+    )
+    for item, capped in zip(promoted, promoted_prices, strict=True):
+        item.quoted_score = capped.score
+        item.experiment_delta = capped.experiment_delta
+        item.policy_id = capped.policy
+
+    updated_rows = await conn.fetch(
+        PROMOTE_QUOTES,
+        query.user_id,
+        [item.quote_id for item in promoted],
+        [str(item.quoted_score) for item in promoted],
+        [str(item.legacy_baseline) for item in promoted],
+        [str(item.experiment_delta) for item in promoted],
+        [item.policy_id for item in promoted],
+        [item.policy_epoch for item in promoted],
+        [reward_tier(item.quoted_score, item.legacy_baseline) for item in promoted],
+        [item.pricing_inputs for item in promoted],
+        [item.pricing_theta for item in promoted],
+    )
+    if len(updated_rows) != len(promoted):
+        raise HTTPException(
+            503,
+            {
+                "code": "QUOTE_EXPIRED_DURING_PROMOTION",
+                "retryable": True,
+                "message": "Quote expired during promotion. Retry the request.",
+            },
+        )
+    for updated in updated_rows:
+        rows[updated["target_key"]] = dict(updated)
+    return fallbacks
 
 
 async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest) -> QuoteResponse:
@@ -39,8 +232,10 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     targets = {target.target_key: target for target in query.targets}
     if len(targets) != len(query.targets):
         raise HTTPException(422, "Duplicate target_key")
-    lease_keys = {key for key, target in targets.items()
-                  if target.lease_confirmed and target.target_type == "proof_node"}
+    lease_keys = {
+        key for key, target in targets.items()
+        if target.lease_confirmed and target.target_type in ("proof_node", "decomposition")
+    }
     rows, layers = {}, {}
     for key in targets:
         if key not in lease_keys and (row := cache.get(query.user_id, key)) is not None:
@@ -49,7 +244,10 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     missing = sorted(targets.keys() - rows.keys())
     read_started = monotonic()
     experiment_fallbacks = 0
+    fallback_policy_epoch: str | None = None
     if missing:
+        generations = {key: cache.generation(query.user_id, key) for key in missing}
+        consumed_keys: set[str] = set()
         async with pool.acquire() as conn, conn.transaction():
             # Requests for one member can overlap across workers. Lease marking and
             # renewal share this lock so mixed batches cannot deadlock each other.
@@ -57,23 +255,24 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
             stored_rows = await conn.fetch(READ_QUOTES, query.user_id, missing)
             renew = False
             for row in stored_rows:
+                key = row["target_key"]
+                # Check consumption BEFORE expiry so an expired+consumed row is never
+                # silently renewed into a fresh unconsumed quote with consumed_at=NULL.
+                if row["consumed_at"] is not None:
+                    consumed_keys.add(key)
+                    continue
                 if row["remaining_seconds"] <= 0:
                     renew = True
                     continue
-                key = row["target_key"]
                 rows[key], layers[key] = dict(row), "PG"
-            pending = [key for key in missing if key not in rows]
+            _raise_if_consumed_leased(cache, query.user_id, targets, lease_keys, consumed_keys)
+            pending = [key for key in missing if key not in rows and key not in consumed_keys]
+            config = None
+            theta = None
             if pending:
                 config = await load_config(conn)
                 theta = (await read_pool(conn, "solve_pool")).thermostat_coeff
-                target_data = []
-                for key in pending:
-                    target = targets[key]
-                    data = target.model_dump(exclude_none=True, exclude_defaults=True)
-                    if target.target_type == "decomposition":
-                        # Descendant shares settle separately and never use this lock.
-                        data.update(target_type="decomposition", claim_type="DECOMP_ACCEPTED", verified_leaf=False)
-                    target_data.append(data)
+                target_data = [_target_pricing_data(targets[key]) for key in pending]
                 feature_args = {
                     "member_login": query.member_login,
                     "user_features": query.user_features,
@@ -93,20 +292,10 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                                 baseline_score=Decimal(0), experiment_delta=Decimal(0),
                                 policy="verifier_slice_v1", epoch=config.epoch,
                             )
-                if any(price.experiment_delta > 0 for price in prices):
-                    experiment = await read_pool(conn, "experiment_pool", for_update=True)
-                    headroom = experiment.available_balance - await outstanding_experiment_delta(conn)
-                    for index, price in enumerate(prices):
-                        if price.experiment_delta <= 0:
-                            continue
-                        if price.experiment_delta <= headroom:
-                            headroom -= price.experiment_delta
-                        else:
-                            experiment_fallbacks += 1
-                            prices[index] = Pricing(
-                                score=price.baseline_score, baseline_score=price.baseline_score,
-                                experiment_delta=Decimal(0), policy="legacy_v1", epoch=price.epoch,
-                            )
+                leased_flags = [key in lease_keys for key in pending]
+                experiment_fallbacks += await _cap_experiment_headroom(
+                    conn, prices, leased_flags, read_pool=read_pool,
+                )
                 prefix = f"qt_{uuid4().hex}_"
                 quote_ids = [f"{prefix}{i}" for i in range(len(pending))]
                 tiers = ["STANDARD" if targets[key].target_type == "verifier_uptime_30m"
@@ -123,7 +312,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                         quote_ids, [str(price.score) for price in prices],
                         [str(price.baseline_score) for price in prices],
                         [str(price.experiment_delta) for price in prices],
-                        tiers, [key in lease_keys for key in pending], signals, float(theta),
+                        tiers, leased_flags, signals, float(theta),
                     )
                 if renew:
                     new_rows = await conn.fetch(UPSERT, *args)
@@ -147,6 +336,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                             row = dict(target_key=key, quote_id=quote_ids[i], policy_epoch=price.epoch,  # noqa: C408
                                        policy_id=price.policy, quoted_score=price.score,
                                        reward_tier=tiers[i], locked_at=locked, expires_at=expires,
+                                       leased_at=locked if key in lease_keys else None,
                                        remaining_seconds=LOCK_HOURS * 3600)
                             row["cached_public"] = public_quote(row, cache_hit=False)
                             issued[key] = row
@@ -164,31 +354,74 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 unresolved = sorted(set(pending) - issued.keys())
                 if unresolved:
                     for row in await conn.fetch(READ_QUOTES, query.user_id, unresolved):
+                        key = row["target_key"]
+                        if row["consumed_at"] is not None:
+                            consumed_keys.add(key)
+                            continue
                         if row["remaining_seconds"] <= 0:
                             continue
-                        key = row["target_key"]
                         rows[key], layers[key] = dict(row), "PG"
-                    if any(key not in rows for key in unresolved):
-                        raise HTTPException(503, "Quote expired during renewal. Retry the request.")
-            if lease_keys:
-                await conn.execute("""
-                    UPDATE pm_points.score_quotes SET leased_at = clock_timestamp()
-                    WHERE user_id = $1 AND quote_id = ANY($2::text[])
-                      AND leased_at IS NULL AND consumed_at IS NULL
-                      AND expires_at > clock_timestamp()
-                """, query.user_id, [rows[key]["quote_id"] for key in lease_keys])
+                    _raise_if_consumed_leased(cache, query.user_id, targets, lease_keys, consumed_keys)
+                    if any(key not in rows and key not in consumed_keys for key in unresolved):
+                        raise HTTPException(
+                            503,
+                            {
+                                "code": "QUOTE_EXPIRED_DURING_RENEWAL",
+                                "retryable": True,
+                                "message": "Quote expired during renewal. Retry the request.",
+                            },
+                        )
+            promote_keys = [
+                key for key in targets
+                if key in lease_keys and layers.get(key) == "PG"
+                and rows[key]["leased_at"] is None and rows[key]["consumed_at"] is None
+            ]
+            if promote_keys:
+                if config is None:
+                    config = await load_config(conn)
+                if theta is None:
+                    theta = (await read_pool(conn, "solve_pool")).thermostat_coeff
+                experiment_fallbacks += await _promote_leased_quotes(
+                    conn, query, targets, rows, promote_keys,
+                    config=config, theta=theta, price_batch=price_batch, read_pool=read_pool,
+                )
+            if not rows:
+                if config is None:
+                    config = await load_config(conn)
+                fallback_policy_epoch = config.epoch
+        for key in consumed_keys:
+            cache.evict(query.user_id, key)
         for key in missing:
+            if key not in rows:
+                continue
             if "cached_public" not in rows[key]:
                 rows[key]["cached_public"] = public_quote(rows[key], cache_hit=layers[key] != "COMPUTE")
-            cache.put(query.user_id, rows[key], read_started)
+            cache.put(
+                query.user_id,
+                rows[key],
+                read_started,
+                expected_generation=generations[key],
+            )
 
     metrics = Counter()
     result = []
     for key in targets:
+        if key not in rows:
+            continue
         row, layer = rows[key], layers[key]
         metrics[layer, row["policy_id"]] += 1
         result.append(row["cached_public"])
-    latest = max(rows.values(), key=lambda row: row["locked_at"])
+    if rows:
+        # For mixed batches spanning multiple epochs, top-level policy_epoch reports
+        # the epoch of the row with the most recent effective pricing timestamp
+        # (leased_at or locked_at); per-quote authoritative epochs live in score_quotes.
+        latest = max(
+            rows.values(),
+            key=lambda row: (row.get("leased_at") or row["locked_at"], row.get("leased_at") is not None, row["target_key"]),
+        )
+        policy_epoch = latest["policy_epoch"]
+    else:
+        policy_epoch = fallback_policy_epoch or ""
     elapsed_ms = (perf_counter() - started) * 1000
     if experiment_fallbacks:
         emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
@@ -196,4 +429,4 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     for (layer, strategy), count in metrics.items():
         emit("points.quote.issued", latency_ms=elapsed_ms, cache_layer=layer,
              strategy_id=strategy, quote_count=count)
-    return QuoteResponse(user_id=query.user_id, policy_epoch=latest["policy_epoch"], quotes=result)
+    return QuoteResponse(user_id=query.user_id, policy_epoch=policy_epoch, quotes=result)

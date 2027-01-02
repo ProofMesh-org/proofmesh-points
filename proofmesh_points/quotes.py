@@ -35,6 +35,7 @@ from .quotes_lib.models import (
     INCENTIVE_BANNER,
     LOCK_HOURS,
     MAX_TARGETS,
+    PREVIEW_REWARD_BADGES,
     PUBLIC_HIGHLIGHTS,
     REWARD_BADGES,
     TARGET_KEY_MAX_BYTES,
@@ -61,6 +62,7 @@ from .quotes_lib.storage import (
     INSERT_NEW,
     INSERT_QUOTES,
     INSERT_SHARED,
+    PROMOTE_QUOTES,
     READ_QUOTES,
     ROW_FIELDS,
     UPSERT,
@@ -72,26 +74,28 @@ from .quotes_lib.storage import (
 # Keep wildcard imports compatible, including the original imported dependencies.
 __all__ = [
     "INCENTIVE_BANNER", "INSERT_COLUMNS", "INSERT_NEW", "INSERT_QUOTES", "INSERT_SHARED",
-    "LOCK_HOURS", "MAX_TARGETS", "PUBLIC_HIGHLIGHTS", "READ_QUOTES", "REWARD_BADGES",
-    "ROUND_DOWN", "ROW_FIELDS", "TARGET_KEY_MAX_BYTES", "UPSERT", "APIRouter", "AfterValidator",
-    "Annotated", "Any", "BaseModel", "ConfigDict", "Counter", "Decimal", "EntityId", "Field",
-    "HTTPException", "Literal", "OrderedDict", "Pricing", "PublicQuote", "Query", "QuoteCache",
-    "QuoteRequest", "QuoteResponse", "QuoteTarget", "Request", "Response", "StringConstraints",
-    "TargetKey", "Text", "ValidationError", "active_quote_exposure", "asyncio", "asyncpg",
-    "check_target_key", "dataclass", "datetime", "emit", "get_quotes", "json", "load_config",
-    "load_quotes", "lock_quote_user", "model_validator", "monotonic",
+    "LOCK_HOURS", "MAX_TARGETS", "PREVIEW_REWARD_BADGES", "PROMOTE_QUOTES", "PUBLIC_HIGHLIGHTS", "READ_QUOTES",
+    "REWARD_BADGES", "ROUND_DOWN", "ROW_FIELDS", "TARGET_KEY_MAX_BYTES", "UPSERT", "APIRouter",
+    "AfterValidator", "Annotated", "Any", "BaseModel", "ConfigDict", "Counter", "Decimal",
+    "EntityId", "Field", "HTTPException", "Literal", "OrderedDict", "Pricing", "PublicQuote",
+    "Query", "QuoteCache", "QuoteRequest", "QuoteResponse", "QuoteTarget", "Request", "Response",
+    "StringConstraints", "TargetKey", "Text", "ValidationError", "active_quote_exposure",
+    "asyncio", "asyncpg", "check_target_key", "dataclass", "datetime", "emit", "get_quotes",
+    "json", "load_config", "load_quotes", "lock_quote_user", "model_validator", "monotonic",
     "outstanding_experiment_delta", "parse_proof_key", "perf_counter", "post_quotes",
     "price_batch", "pricing_inputs", "proof_key", "public_incentives", "public_quote",
-    "read_pool", "record_batch", "replace", "reward_tier", "router", "timedelta", "uuid4",
+    "public_router", "read_pool", "record_batch", "replace", "reward_tier", "router", "timedelta",
+    "uuid4",
 ]
 
+public_router = APIRouter()
 router = APIRouter()
 
 
-@router.get("/v1/incentive-policy-public")
+@public_router.get("/v1/incentive-policy-public")
 async def public_incentives():
     return {
-        "headline": "🔥 动态悬赏与算力激励池已开启：查分即锁定 3 小时到手奖励！",
+        "headline": "🔥 动态悬赏与算力激励池已开启：浏览展示实时预估，确认认领锁定 3 小时到手奖励！",
         "lock_window_hours": LOCK_HOURS,
         "highlights": PUBLIC_HIGHLIGHTS,
     }

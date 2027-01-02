@@ -1,5 +1,6 @@
 """Quote SQL, member locks and outstanding exposure."""
 
+from datetime import datetime
 from decimal import Decimal
 
 import asyncpg
@@ -7,8 +8,10 @@ import asyncpg
 from .models import LOCK_HOURS
 
 ROW_FIELDS = """
-    target_key, quote_id, policy_epoch, policy_id, quoted_score, locked_at, expires_at,
-    reward_tier, extract(epoch FROM (expires_at - clock_timestamp()))::float8 AS remaining_seconds
+    target_key, quote_id, policy_epoch, policy_id, quoted_score, legacy_baseline,
+    experiment_delta, locked_at, expires_at, leased_at, consumed_at, reward_tier,
+    pricing_theta,
+    extract(epoch FROM (expires_at - clock_timestamp()))::float8 AS remaining_seconds
 """
 
 # Bound each probe by the composite primary key. A cached ANY(array) plan can
@@ -67,7 +70,7 @@ UPSERT = f"""
                legacy_baseline, experiment_delta, reward_tier, locked_at, expires_at,
                leased_at, consumed_at, pricing_inputs, pricing_theta
         FROM pm_points.score_quotes, lock_time
-        WHERE user_id = $1 AND target_key = ANY($2::text[]) AND expires_at <= now
+        WHERE user_id = $1 AND target_key = ANY($2::text[]) AND expires_at <= now AND consumed_at IS NULL
         ON CONFLICT (quote_id) DO NOTHING
     )
     {INSERT_QUOTES}
@@ -78,7 +81,35 @@ UPSERT = f"""
         pricing_inputs = EXCLUDED.pricing_inputs, pricing_theta = EXCLUDED.pricing_theta,
         reward_tier = EXCLUDED.reward_tier, locked_at = EXCLUDED.locked_at,
         expires_at = EXCLUDED.expires_at, leased_at = EXCLUDED.leased_at, consumed_at = NULL
-    WHERE quotes.expires_at <= EXCLUDED.locked_at
+    WHERE quotes.expires_at <= EXCLUDED.locked_at AND quotes.consumed_at IS NULL
+    RETURNING {ROW_FIELDS}
+"""
+PROMOTE_QUOTES = f"""
+    WITH promote_time AS (SELECT clock_timestamp() AS now)
+    UPDATE pm_points.score_quotes AS quotes
+    SET leased_at = promote_time.now,
+        expires_at = promote_time.now + make_interval(hours => {LOCK_HOURS}),
+        quoted_score = proposed.new_quoted_score::numeric,
+        legacy_baseline = proposed.new_legacy_baseline::numeric,
+        experiment_delta = proposed.new_experiment_delta::numeric,
+        policy_id = proposed.new_policy_id,
+        policy_epoch = proposed.new_policy_epoch,
+        reward_tier = proposed.new_reward_tier,
+        pricing_inputs = proposed.new_pricing_inputs::jsonb,
+        pricing_theta = proposed.new_pricing_theta
+    FROM promote_time
+    CROSS JOIN unnest(
+        $2::text[], $3::text[], $4::text[], $5::text[],
+        $6::text[], $7::text[], $8::text[], $9::text[], $10::float8[]
+    ) AS proposed(
+        new_quote_id, new_quoted_score, new_legacy_baseline, new_experiment_delta,
+        new_policy_id, new_policy_epoch, new_reward_tier, new_pricing_inputs, new_pricing_theta
+    )
+    WHERE quotes.user_id = $1
+      AND quotes.quote_id = proposed.new_quote_id
+      AND quotes.leased_at IS NULL
+      AND quotes.consumed_at IS NULL
+      AND quotes.expires_at > promote_time.now
     RETURNING {ROW_FIELDS}
 """
 
@@ -94,8 +125,16 @@ async def lock_quote_user(conn: asyncpg.Connection, user_id: str) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(782367, hashtext($1))", user_id)
 
 
-async def outstanding_experiment_delta(conn: asyncpg.Connection) -> Decimal:
+async def outstanding_experiment_delta(
+    conn: asyncpg.Connection,
+    *,
+    exclude_quote_id: str | None = None,
+    observed_at: datetime | None = None,
+) -> Decimal:
     return await conn.fetchval("""
         SELECT COALESCE(sum(experiment_delta), 0) FROM pm_points.score_quotes
-        WHERE consumed_at IS NULL AND experiment_delta > 0 AND expires_at > statement_timestamp()
-    """)
+        WHERE leased_at IS NOT NULL AND consumed_at IS NULL
+          AND experiment_delta > 0
+          AND expires_at > coalesce($2::timestamptz, statement_timestamp())
+          AND ($1::text IS NULL OR quote_id <> $1)
+    """, exclude_quote_id, observed_at)

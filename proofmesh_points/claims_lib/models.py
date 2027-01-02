@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+import math
 from typing import Annotated, Any, Literal
 
 from fastapi import HTTPException
@@ -39,10 +40,40 @@ class Reversal(BaseModel):
         return self
 
 
+def retry_after_seconds(deficit: Decimal, refill_per_hour: Decimal) -> int:
+    if refill_per_hour <= ZERO:
+        return 300
+    if deficit <= ZERO:
+        return 5
+    seconds = math.ceil((deficit / refill_per_hour) * Decimal(3600))
+    return min(300, max(5, seconds))
+
+
 class PoolShortfall(HTTPException):
-    def __init__(self, pool_id: str, detail: str):
-        super().__init__(503, detail)
+    def __init__(
+        self,
+        pool_id: str,
+        detail: str,
+        *,
+        scope: Literal["unquoted_only", "pool_exhausted"] = "pool_exhausted",
+        retry_after_secs: int = 30,
+    ):
+        retry_after = max(1, int(retry_after_secs))
+        super().__init__(
+            429,
+            {
+                "code": "RETRYABLE_POOL_SHORTFALL",
+                "retryable": True,
+                "pool_id": pool_id,
+                "scope": scope,
+                "retry_after_secs": retry_after,
+                "message": detail,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
         self.pool_id = pool_id
+        self.scope = scope
+        self.retry_after_secs = retry_after
 
 
 class RetryableClockSkew(HTTPException):

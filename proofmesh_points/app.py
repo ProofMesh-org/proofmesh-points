@@ -86,7 +86,8 @@ def create_app(
         return {"ok": True, "service": "proofmesh-points", "version": __version__,
                 "active_mode": config.active_mode, "policy_epoch": config.epoch}
 
-    api.include_router(quotes.router)
+    api.include_router(quotes.public_router)
+    api.include_router(quotes.router, dependencies=[Depends(authorize)])
     api.include_router(leaderboard.router)
     api.include_router(leaderboard.internal_router, dependencies=[Depends(authorize)])
     api.include_router(admin.router, dependencies=[Depends(authorize)])

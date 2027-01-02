@@ -11,7 +11,16 @@ from ..experiments import Pricing
 from ..pools import read_pool, reserve_compute
 from ..quotes import proof_key
 from ..strategies import repeated_template
-from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew, WindowReceipt, WorkerReceipt
+from .models import (
+    CENT,
+    ZERO,
+    Claim,
+    PoolShortfall,
+    RetryableClockSkew,
+    WindowReceipt,
+    WorkerReceipt,
+    retry_after_seconds,
+)
 from .storage import database_now, lock_name
 
 
@@ -79,7 +88,14 @@ async def read_compute(
         reserved = sum(shares.values(), ZERO)
         # Funding determines when the window can open, never the size of its shares.
         if not budget or reserved > pool.spendable_balance:
-            raise PoolShortfall("compute_pool", "Compute window awaits pool replenishment")
+            retry_after = (
+                300 if not budget
+                else retry_after_seconds(reserved - pool.spendable_balance, pool.refill_per_hour)
+            )
+            raise PoolShortfall(
+                "compute_pool", "Compute window awaits pool replenishment",
+                scope="pool_exhausted", retry_after_secs=retry_after,
+            )
         await reserve_compute(conn, reserved)
         await conn.execute(
             """INSERT INTO pm_points.compute_windows(window_start, roster, budget, reserved)
@@ -128,3 +144,12 @@ def proof_target(claim: Claim) -> dict | None:
         "target_type": "proof_node", "target_key": canonical, "claim_type": claim.claim_type,
         "task_id": task, "node_id": node, "difficulty": claim.difficulty,
     }
+
+
+def quote_target_key(claim_type: str, target: dict) -> str | None:
+    """Derive the score_quotes target_key for a validated proof/decomp target."""
+    if target["source_leaf"]:
+        return None
+    if claim_type == "DECOMP_ACCEPTED":
+        return proof_key(target["task_id"], target["node_id"], decomposition=True)
+    return target["target_key"]

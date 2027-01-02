@@ -82,11 +82,13 @@ router = APIRouter()
 @router.post("/v1/claims")
 async def submit_claim(request: Request, claim: Annotated[Claim | Reversal, Field(discriminator="claim_type")]):
     started = perf_counter()
+    consumed_quotes: list[tuple[str, str]] = []
     try:
         async with request.app.state.pool.acquire() as conn, conn.transaction():
             response, pool_id, circuit_open, created_at = await settle(
                 conn, claim,
                 max_retryable_future_skew_secs=request.app.state.settings.max_retryable_future_skew_secs,
+                consumed_quotes=consumed_quotes,
             )
     except RetryableClockSkew as exc:
         emit("points.claim.failed", pool_id=exc.pool_id, granted=False,
@@ -96,6 +98,10 @@ async def submit_claim(request: Request, claim: Annotated[Claim | Reversal, Fiel
         emit("points.claim.failed", pool_id=exc.pool_id, granted=False,
              decision_code="RETRYABLE_POOL_SHORTFALL", latency_ms=(perf_counter() - started) * 1000)
         raise
+    quote_cache = getattr(request.app.state, "quote_cache", None)
+    if quote_cache is not None:
+        for user_id, target_key in consumed_quotes:
+            quote_cache.evict(user_id, target_key)
     if pool_id:
         emit("points.claim.adjudicated", ledger_id=response["ledger_event_id"], occurred_at=created_at,
              pool_id=pool_id, granted=response["granted"], decision_code=response["decision_code"],
