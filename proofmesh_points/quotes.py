@@ -94,7 +94,7 @@ router = APIRouter()
 @public_router.get("/v1/incentive-policy-public")
 async def public_incentives():
     return {
-        "headline": "🔥 动态悬赏与算力激励池已开启：查分即锁定 3 小时到手奖励！",
+        "headline": "🔥 动态悬赏与算力激励池已开启：浏览展示实时预估，确认认领锁定 3 小时到手奖励！",
         "lock_window_hours": LOCK_HOURS,
         "highlights": PUBLIC_HIGHLIGHTS,
     }

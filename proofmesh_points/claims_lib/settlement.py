@@ -7,9 +7,25 @@ from fastapi import HTTPException
 
 from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..pools import refund_pool
+from ..quotes import proof_key
 from .adjudication import adjudicate
 from .models import ZERO, Claim, Reversal
+from .receipts import proof_target
 from .storage import lock_name
+
+
+def _replay_quote_key(claim: Claim) -> str | None:
+    if claim.claim_type == "VERIFIER_UPTIME_30M":
+        return None
+    target = proof_target(claim)
+    if target is None or target["source_leaf"]:
+        return None
+    if claim.claim_type == "DECOMP_ACCEPTED":
+        try:
+            return proof_key(target["task_id"], target["node_id"], decomposition=True)
+        except ValueError:
+            return None
+    return target["target_key"]
 
 
 async def reverse_credit(conn, claim: Reversal):
@@ -80,6 +96,7 @@ async def reverse_credit(conn, claim: Reversal):
 async def settle(
     conn, claim: Claim | Reversal, *,
     max_retryable_future_skew_secs: float = DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS,
+    consumed_quotes: list[tuple[str, str]] | None = None,
 ):
     payload = claim.model_dump_json()
     await lock_name(conn, "request", claim.idempotency_key)
@@ -93,6 +110,10 @@ async def settle(
         if not replay["matches"]:
             raise HTTPException(409, "Idempotency key already used")
         response = json.loads(replay["response"])
+        if consumed_quotes is not None and isinstance(claim, Claim) and response.get("matched_quote_id"):
+            consumed_key = _replay_quote_key(claim)
+            if consumed_key is not None:
+                consumed_quotes.append((claim.user_id, consumed_key))
         # Rejections and older, minimal responses have no stable award to re-emit.
         pool_id = replay["pool_id"] if response.get("ledger_event_id") else None
         return response, pool_id, False, replay["created_at"]
@@ -108,6 +129,7 @@ async def settle(
     else:
         response, pool_id, circuit_open = await adjudicate(
             conn, claim, max_retryable_future_skew_secs,
+            consumed_quotes=consumed_quotes,
         )
     created_at = await conn.fetchval("""
         INSERT INTO pm_points.claim_decisions(idempotency_key,request_payload,response)

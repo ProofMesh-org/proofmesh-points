@@ -1,7 +1,12 @@
+import ast
 import asyncio
+import importlib
+import inspect
 from io import StringIO
 import json
 import os
+from pathlib import Path
+import pkgutil
 import sys
 from threading import Event
 from uuid import uuid4
@@ -9,6 +14,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+import proofmesh_points
 from proofmesh_points import events
 from proofmesh_points.app import create_app
 from proofmesh_points.events import emit, flush
@@ -139,3 +145,63 @@ async def test_policy_and_lineage_survive_restart():
         assert reply["quotes"][0] == {**original["quotes"][0], "cache_hit": True}
         quota = (await client.get(f"/v1/members/{member}/quota-snapshot")).raise_for_status().json()
         assert quota["total_score"] == 1.35 and quota["extra_leases"] == 0
+
+
+def test_all_modules_resolve_annotations_eagerly():
+    """Simulate Python 3.11-3.13 eager annotation evaluation across every package module."""
+    module_names = [proofmesh_points.__name__] + sorted(
+        info.name
+        for info in pkgutil.walk_packages(
+            proofmesh_points.__path__, proofmesh_points.__name__ + ".",
+        )
+    )
+    assert len(module_names) >= 20
+    for mod_name in module_names:
+        mod = importlib.import_module(mod_name)
+        inspect.get_annotations(mod, eval_str=True)
+        for _, obj in inspect.getmembers(mod):
+            if getattr(obj, "__module__", None) != mod_name:
+                continue
+            if inspect.isfunction(obj) or inspect.iscoroutinefunction(obj):
+                inspect.get_annotations(obj, eval_str=True)
+            elif inspect.isclass(obj):
+                inspect.get_annotations(obj, eval_str=True)
+                for attr in obj.__dict__.values():
+                    targets = []
+                    if isinstance(attr, (classmethod, staticmethod)):
+                        targets.append(attr.__func__)
+                    elif isinstance(attr, property):
+                        targets.extend(fn for fn in (attr.fget, attr.fset, attr.fdel) if fn is not None)
+                    elif inspect.isfunction(attr) or inspect.iscoroutinefunction(attr):
+                        targets.append(attr)
+                    for fn in targets:
+                        if getattr(fn, "__module__", None) == mod_name:
+                            inspect.get_annotations(fn, eval_str=True)
+
+        # Also evaluate AST annotations in module globals for files without
+        # `from __future__ import annotations`, catching nested functions too.
+        source_path = Path(mod.__file__)
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        has_future_annotations = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in tree.body
+        )
+        if not has_future_annotations:
+            namespace = vars(mod)
+            for node in ast.walk(tree):
+                exprs = []
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+                    exprs.extend(arg.annotation for arg in all_args if arg.annotation is not None)
+                    if node.args.vararg and node.args.vararg.annotation is not None:
+                        exprs.append(node.args.vararg.annotation)
+                    if node.args.kwarg and node.args.kwarg.annotation is not None:
+                        exprs.append(node.args.kwarg.annotation)
+                    if node.returns is not None:
+                        exprs.append(node.returns)
+                elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+                    exprs.append(node.annotation)
+                for expr in exprs:
+                    eval(compile(ast.Expression(expr), str(source_path), "eval"), namespace, namespace)

@@ -211,7 +211,9 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     missing = sorted(targets.keys() - rows.keys())
     read_started = monotonic()
     experiment_fallbacks = 0
+    fallback_policy_epoch: str | None = None
     if missing:
+        consumed_keys: set[str] = set()
         async with pool.acquire() as conn, conn.transaction():
             # Requests for one member can overlap across workers. Lease marking and
             # renewal share this lock so mixed batches cannot deadlock each other.
@@ -219,12 +221,33 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
             stored_rows = await conn.fetch(READ_QUOTES, query.user_id, missing)
             renew = False
             for row in stored_rows:
+                key = row["target_key"]
+                # Check consumption BEFORE expiry so an expired+consumed row is never
+                # silently renewed into a fresh unconsumed quote with consumed_at=NULL.
+                if row["consumed_at"] is not None:
+                    consumed_keys.add(key)
+                    continue
                 if row["remaining_seconds"] <= 0:
                     renew = True
                     continue
-                key = row["target_key"]
                 rows[key], layers[key] = dict(row), "PG"
-            pending = [key for key in missing if key not in rows]
+            consumed_leased = [
+                key for key in targets
+                if key in lease_keys and key in consumed_keys
+            ]
+            if consumed_leased:
+                for key in consumed_keys:
+                    cache.evict(query.user_id, key)
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "QUOTE_ALREADY_CONSUMED",
+                        "retryable": False,
+                        "target_keys": consumed_leased,
+                        "message": "Quote already consumed for this target.",
+                    },
+                )
+            pending = [key for key in missing if key not in rows and key not in consumed_keys]
             config = None
             theta = None
             if pending:
@@ -319,11 +342,30 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 unresolved = sorted(set(pending) - issued.keys())
                 if unresolved:
                     for row in await conn.fetch(READ_QUOTES, query.user_id, unresolved):
+                        key = row["target_key"]
+                        if row["consumed_at"] is not None:
+                            consumed_keys.add(key)
+                            continue
                         if row["remaining_seconds"] <= 0:
                             continue
-                        key = row["target_key"]
                         rows[key], layers[key] = dict(row), "PG"
-                    if any(key not in rows for key in unresolved):
+                    consumed_leased = [
+                        key for key in targets
+                        if key in lease_keys and key in consumed_keys
+                    ]
+                    if consumed_leased:
+                        for key in consumed_keys:
+                            cache.evict(query.user_id, key)
+                        raise HTTPException(
+                            409,
+                            {
+                                "code": "QUOTE_ALREADY_CONSUMED",
+                                "retryable": False,
+                                "target_keys": consumed_leased,
+                                "message": "Quote already consumed for this target.",
+                            },
+                        )
+                    if any(key not in rows and key not in consumed_keys for key in unresolved):
                         raise HTTPException(
                             503,
                             {
@@ -332,21 +374,6 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                                 "message": "Quote expired during renewal. Retry the request.",
                             },
                         )
-            consumed_leased = [
-                key for key in targets
-                if key in lease_keys and layers.get(key) == "PG"
-                and rows[key]["consumed_at"] is not None
-            ]
-            if consumed_leased:
-                raise HTTPException(
-                    409,
-                    {
-                        "code": "QUOTE_ALREADY_CONSUMED",
-                        "retryable": False,
-                        "target_keys": consumed_leased,
-                        "message": "Quote already consumed for this target.",
-                    },
-                )
             promote_keys = [
                 key for key in targets
                 if key in lease_keys and layers.get(key) == "PG"
@@ -361,7 +388,15 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                     conn, query, targets, rows, promote_keys,
                     config=config, theta=theta, price_batch=price_batch, read_pool=read_pool,
                 )
+            if not rows:
+                if config is None:
+                    config = await load_config(conn)
+                fallback_policy_epoch = config.epoch
+        for key in consumed_keys:
+            cache.evict(query.user_id, key)
         for key in missing:
+            if key not in rows:
+                continue
             if "cached_public" not in rows[key]:
                 rows[key]["cached_public"] = public_quote(rows[key], cache_hit=layers[key] != "COMPUTE")
             cache.put(query.user_id, rows[key], read_started)
@@ -369,10 +404,22 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     metrics = Counter()
     result = []
     for key in targets:
+        if key not in rows:
+            continue
         row, layer = rows[key], layers[key]
         metrics[layer, row["policy_id"]] += 1
         result.append(row["cached_public"])
-    latest = max(rows.values(), key=lambda row: row.get("leased_at") or row["locked_at"])
+    if rows:
+        # For mixed batches spanning multiple epochs, top-level policy_epoch reports
+        # the epoch of the row with the most recent effective pricing timestamp
+        # (leased_at or locked_at); per-quote authoritative epochs live in score_quotes.
+        latest = max(
+            rows.values(),
+            key=lambda row: (row.get("leased_at") or row["locked_at"], row.get("leased_at") is not None, row["target_key"]),
+        )
+        policy_epoch = latest["policy_epoch"]
+    else:
+        policy_epoch = fallback_policy_epoch or ""
     elapsed_ms = (perf_counter() - started) * 1000
     if experiment_fallbacks:
         emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
@@ -380,4 +427,4 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
     for (layer, strategy), count in metrics.items():
         emit("points.quote.issued", latency_ms=elapsed_ms, cache_layer=layer,
              strategy_id=strategy, quote_count=count)
-    return QuoteResponse(user_id=query.user_id, policy_epoch=latest["policy_epoch"], quotes=result)
+    return QuoteResponse(user_id=query.user_id, policy_epoch=policy_epoch, quotes=result)

@@ -41,7 +41,7 @@ PUBLIC_HIGHLIGHTS = [
     {"badge": "STALLED_BOUNTY", "title": "硬骨头动态涨价悬赏",
      "summary": "优先攻坚长期卡壳、阻塞下游的高悬赏节点。"},
     {"badge": "PRICE_LOCK_3H", "title": "3 小时锁价",
-     "summary": "查询或认领可锁定个人报价 3 小时，锁价期内验证通过且符合结算条件时按报价计分。"},
+     "summary": "浏览报价为实时参考预估，确认认领后按当前策略重算封顶并锁定 3 小时，锁价期内验证通过且符合结算条件时按报价计分。"},
     {"badge": "DECOMP_SHARE", "title": "高质量拆题与关键路径奖励",
      "summary": "通过高质量拆题和排除反证推进下游工作，获取关键路径奖励。"},
     {"badge": "VERIFIER_UPTIME", "title": "健康验证机每 30 分钟双份奖励",
@@ -140,8 +140,27 @@ class PublicQuote:
 
 
 class QuoteResponse(BaseModel):
+    """Batch quote response preserving the stable public schema.
+
+    For homogeneous batches, ``policy_epoch`` is the epoch under which every
+    returned quote was priced. For mixed batches spanning multiple policy
+    epochs (for example, an existing locked quote alongside newly issued or
+    newly promoted quotes), top-level ``policy_epoch`` reports the epoch of the
+    returned quote with the most recent effective pricing timestamp
+    (``leased_at or locked_at``); each quote's authoritative epoch remains
+    persisted per row in ``pm_points.score_quotes`` for settlement and audit.
+    When all requested targets were already consumed and omitted
+    (``quotes == []``), ``policy_epoch`` reports the live policy epoch.
+    """
+
     user_id: str
-    policy_epoch: str
+    policy_epoch: str = Field(
+        description=(
+            "Policy epoch of the returned quote with the most recent effective "
+            "pricing timestamp (leased_at or locked_at) in this batch, or the "
+            "live policy epoch when all requested targets were already consumed."
+        ),
+    )
     lock_window_hours: int = LOCK_HOURS
     incentive_banner: str = INCENTIVE_BANNER
     quotes: list[PublicQuote]

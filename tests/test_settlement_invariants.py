@@ -1103,3 +1103,363 @@ async def test_consumed_quote_rejects_reconfirm_with_409_and_dual_shortfall_emit
     assert flush()
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert any(e.get("event") == "points.experiment.circuit_breaker" for e in events)
+
+
+async def test_experiment_pool_lock_wait_expiry_race_preserves_bob_reservation_and_retry_after(api):
+    client, pool = api
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice", "bob"], "policy": "boost_dynamic_v1"}],
+    })
+    await pool.execute("""
+        UPDATE pm_points.pools
+        SET available_balance = 6500, refill_per_hour = 0
+        WHERE pool_id = 'solve_pool'
+    """)
+    await pool.execute("""
+        UPDATE pm_points.pools
+        SET available_balance = 2.24, refill_per_hour = 360,
+            last_refilled_at = clock_timestamp() + interval '1 hour'
+        WHERE pool_id = 'experiment_pool'
+    """)
+
+    # Alice locks the entire 2.24 experiment_pool headroom.
+    alice_q = await quote(client, "lock-wait-alice", lease_confirmed=True)
+    assert alice_q["quoted_score"] == 8.24
+
+    # Give Alice's quote a tight 800ms remaining window so she enters settlement
+    # while unexpired, blocks on experiment_pool FOR UPDATE, and expires mid-wait.
+    alice_expires_at = await pool.fetchval("""
+        UPDATE pm_points.score_quotes
+        SET locked_at = clock_timestamp() - interval '3 hours' + interval '800 milliseconds',
+            leased_at = clock_timestamp() - interval '3 hours' + interval '800 milliseconds',
+            expires_at = clock_timestamp() + interval '800 milliseconds'
+        WHERE quote_id = $1
+        RETURNING expires_at
+    """, alice_q["quote_id"])
+
+    from proofmesh_points.quotes import outstanding_experiment_delta
+
+    async with pool.acquire() as conn_bob:
+        async with conn_bob.transaction():
+            await conn_bob.execute(
+                "SELECT 1 FROM pm_points.pools WHERE pool_id = 'experiment_pool' FOR UPDATE"
+            )
+            alice_task = asyncio.create_task(
+                client.post("/v1/claims", json=proof("lock-wait-alice"))
+            )
+            async with asyncio.timeout(3):
+                while await pool.fetchval("""
+                    SELECT count(*) FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'
+                """) < 1:
+                    await asyncio.sleep(0.01)
+
+            # Confirm Alice reached the PG lock wait BEFORE her quote expired.
+            assert await pool.fetchval("SELECT clock_timestamp()") < alice_expires_at
+
+            # Hold the lock across Alice's expiry boundary.
+            async with asyncio.timeout(3):
+                while await pool.fetchval("SELECT clock_timestamp()") <= alice_expires_at:
+                    await asyncio.sleep(0.02)
+
+            # With Alice expired, Bob observes zero active reservations and reserves 2.24.
+            assert await outstanding_experiment_delta(conn_bob) == Decimal(0)
+            await conn_bob.execute("""
+                INSERT INTO pm_points.score_quotes
+                    (user_id, target_key, policy_epoch, policy_id, quote_id, quoted_score,
+                     legacy_baseline, experiment_delta, reward_tier, locked_at, expires_at, leased_at)
+                VALUES (
+                    'github:bob', 'node:task:bob-lock-race', 'initial', 'boost_dynamic_v1',
+                    'qt_bob_lock_race', 8.24, 6.00, 2.24, 'BOOSTED',
+                    clock_timestamp(), clock_timestamp() + interval '3 hours', clock_timestamp()
+                )
+            """)
+
+    # After Bob commits and releases experiment_pool FOR UPDATE, Alice resumes.
+    # Alice MUST NOT steal Bob's active 2.24 reservation and must get accurate Retry-After (23s, not 5s).
+    alice_reply = await alice_task
+    assert alice_reply.status_code == 429
+    detail = alice_reply.json()["detail"]
+    assert detail["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert detail["pool_id"] == "experiment_pool"
+    assert alice_reply.headers["retry-after"] == "23"
+    assert await pool.fetchval(
+        "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'experiment_pool'"
+    ) == Decimal("2.24")
+    assert await pool.fetchval(
+        "SELECT consumed_at IS NULL FROM pm_points.score_quotes WHERE quote_id = $1",
+        alice_q["quote_id"],
+    ) is True
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.claim_decisions") == 0
+
+    # Bob's preserved reservation settles cleanly for the full 8.24.
+    bob_claim = {
+        **proof("bob-lock-race"),
+        "idempotency_key": "host:bob-lock-race",
+        "user_id": "github:bob",
+        "member_login": "bob",
+    }
+    bob_award = await post(client, "/v1/claims", bob_claim)
+    assert bob_award["granted"] is True
+    assert bob_award["decision_code"] == "GRANTED_LOCKED_QUOTE"
+    assert bob_award["matched_quote_id"] == "qt_bob_lock_race"
+    assert bob_award["awarded_score"] == 8.24
+    assert await pool.fetchval(
+        "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'experiment_pool'"
+    ) == Decimal("0")
+
+
+async def test_archived_score_quote_history_leased_quote_preserves_active_reservation_and_retry_after(dsn):
+    async with scratch_database(dsn) as scratch:
+        async with service(scratch) as (app, client):
+            pool = app.state.pool
+            await post(client, "/admin/v1/policy", {
+                "active_mode": "legacy_v1",
+                "cohorts": [{"members": ["alice", "bob"], "policy": "boost_dynamic_v1"}],
+            })
+            await pool.execute("""
+                UPDATE pm_points.pools
+                SET available_balance = 6500, refill_per_hour = 0
+                WHERE pool_id = 'solve_pool'
+            """)
+            await pool.execute("""
+                UPDATE pm_points.pools
+                SET available_balance = 5.00, refill_per_hour = 360,
+                    last_refilled_at = clock_timestamp() + interval '1 hour'
+                WHERE pool_id = 'experiment_pool'
+            """)
+
+            # Alice locks a leased quote (delta = 2.24), then it ages past 3h.
+            alice_old = await quote(client, "hist-archived-alice", lease_confirmed=True)
+            assert alice_old["quoted_score"] == 8.24
+            await pool.execute("""
+                UPDATE pm_points.score_quotes
+                SET locked_at = clock_timestamp() - interval '4 hours',
+                    leased_at = clock_timestamp() - interval '4 hours',
+                    expires_at = clock_timestamp() - interval '1 hour'
+                WHERE quote_id = $1
+            """, alice_old["quote_id"])
+
+        # Restarted/cold worker renews the expired quote, archiving alice_old into score_quote_history.
+        async with service(scratch) as (app, client):
+            pool = app.state.pool
+            renewed = await quote(client, "hist-archived-alice", lease_confirmed=False)
+            assert renewed["quote_id"] != alice_old["quote_id"]
+            assert await pool.fetchval("""
+                SELECT leased_at IS NOT NULL AND consumed_at IS NULL
+                FROM pm_points.score_quote_history
+                WHERE quote_id = $1
+            """, alice_old["quote_id"]) is True
+
+            # Bob reserves 4.48 of 5.00 (leaving 0.52 free < 2.24 needed by Alice's archived quote).
+            await post(client, "/v1/quotes", {
+                "user_id": "github:bob", "member_login": "bob",
+                "targets": [
+                    {"target_key": "node:task:bob-arch-1", "lease_confirmed": True},
+                    {"target_key": "node:task:bob-arch-2", "lease_confirmed": True},
+                ],
+            })
+
+            # Alice settles with settled_at inside the archived score_quote_history window.
+            settled_ts = (await pool.fetchval("SELECT clock_timestamp() - interval '3 hours'")).timestamp()
+            delayed_claim = proof("hist-archived-alice", settled_at=settled_ts)
+            reply = await client.post("/v1/claims", json=delayed_claim)
+            assert reply.status_code == 429
+            assert reply.json()["detail"]["pool_id"] == "experiment_pool"
+            # Deficit is 2.24 - (5.00 - 4.48) = 1.72 -> ceil(1.72 / 360 * 3600) = 18s (not 5s!).
+            assert reply.headers["retry-after"] == "18"
+            assert await pool.fetchval(
+                "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'experiment_pool'"
+            ) == Decimal("5")
+            assert await pool.fetchval(
+                "SELECT consumed_at IS NULL FROM pm_points.score_quote_history WHERE quote_id = $1",
+                alice_old["quote_id"],
+            ) is True
+
+            # Top up exact deficit (1.72 -> balance 6.72, free 2.24) and retry the same claim.
+            await pool.execute("""
+                UPDATE pm_points.pools
+                SET available_balance = 6.72
+                WHERE pool_id = 'experiment_pool'
+            """)
+            award = await post(client, "/v1/claims", delayed_claim)
+            assert award["granted"] is True
+            assert award["decision_code"] == "GRANTED_LOCKED_QUOTE"
+            assert award["matched_quote_id"] == alice_old["quote_id"]
+            assert award["awarded_score"] == 8.24
+            assert await pool.fetchval(
+                "SELECT consumed_at IS NOT NULL FROM pm_points.score_quote_history WHERE quote_id = $1",
+                alice_old["quote_id"],
+            ) is True
+            assert await pool.fetchval(
+                "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'experiment_pool'"
+            ) == Decimal("4.48")
+
+
+async def test_consumed_quote_evicts_l1_cache_excludes_from_browse_and_never_renews_expired(dsn):
+    async with scratch_database(dsn) as scratch:
+        async with service(scratch) as (app1, worker1), service(scratch) as (app2, worker2):
+            pool = app1.state.pool
+            live_epoch = (await worker1.get("/v1/health")).raise_for_status().json()["policy_epoch"]
+
+            # 1. Same-worker browse after consume: leased quote cached in worker1 L1 -> settled -> evicted & omitted.
+            q1 = await quote(worker1, "consumed-same", lease_confirmed=True)
+            warm1 = await quote(worker1, "consumed-same", lease_confirmed=False)
+            assert warm1["cache_hit"] is True and warm1["quote_id"] == q1["quote_id"]
+
+            award1 = await post(worker1, "/v1/claims", proof("consumed-same"))
+            assert award1["granted"] is True and award1["matched_quote_id"] == q1["quote_id"]
+
+            same_post = await post(worker1, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-same", "lease_confirmed": False}],
+            })
+            assert same_post["quotes"] == []
+            assert same_post["policy_epoch"] == live_epoch
+            same_get = (await worker1.get("/v1/quotes", params={
+                "user_id": "github:1", "target_keys": "node:task:consumed-same",
+            })).raise_for_status().json()
+            assert same_get["quotes"] == []
+            assert same_get["policy_epoch"] == live_epoch
+            assert app1.state.quote_cache.get("github:1", "node:task:consumed-same") is None
+
+            # Mixed browse omits consumed target and still quotes fresh sibling.
+            mixed = await post(worker1, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [
+                    {"target_key": "node:task:consumed-same", "lease_confirmed": False},
+                    {"target_key": "node:task:fresh-sibling", "lease_confirmed": False},
+                ],
+            })
+            assert [q["target_key"] for q in mixed["quotes"]] == ["node:task:fresh-sibling"]
+
+            # 2. Cold-worker browse after consume: worker2 never cached q1 -> queries PG -> omits consumed quote.
+            cold_post = await post(worker2, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-same", "lease_confirmed": False}],
+            })
+            assert cold_post["quotes"] == []
+            assert cold_post["policy_epoch"] == live_epoch
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-same") is None
+
+            # 3. Warm second-worker 409 cache eviction: worker2 caches q2, worker1 settles it,
+            #    worker2 lease_confirmed=True hits 409 and MUST evict stale L1 before raising!
+            q2 = await quote(worker2, "consumed-409", lease_confirmed=True)
+            warm2 = await quote(worker2, "consumed-409", lease_confirmed=False)
+            assert warm2["cache_hit"] is True and warm2["quote_id"] == q2["quote_id"]
+
+            award2 = await post(worker1, "/v1/claims", proof("consumed-409"))
+            assert award2["granted"] is True and award2["matched_quote_id"] == q2["quote_id"]
+            # Worker2 still has stale L1 until it observes consumption via 409.
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-409") is not None
+
+            reconfirm = await worker2.post("/v1/quotes", json={
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-409", "lease_confirmed": True}],
+            })
+            assert reconfirm.status_code == 409
+            assert reconfirm.json()["detail"]["code"] == "QUOTE_ALREADY_CONSUMED"
+            assert app2.state.quote_cache.get("github:1", "node:task:consumed-409") is None
+
+            after_409_browse = await post(worker2, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-409", "lease_confirmed": False}],
+            })
+            assert after_409_browse["quotes"] == []
+
+            # 4. Expired + consumed row MUST NOT silently renew into a fresh unconsumed quote!
+            await pool.execute("""
+                UPDATE pm_points.score_quotes
+                SET locked_at = clock_timestamp() - interval '4 hours',
+                    leased_at = clock_timestamp() - interval '4 hours',
+                    expires_at = clock_timestamp() - interval '1 hour'
+                WHERE quote_id = $1
+            """, q1["quote_id"])
+
+            expired_browse = await post(worker2, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-same", "lease_confirmed": False}],
+            })
+            assert expired_browse["quotes"] == []
+
+            expired_confirm = await worker2.post("/v1/quotes", json={
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "node:task:consumed-same", "lease_confirmed": True}],
+            })
+            assert expired_confirm.status_code == 409
+            assert expired_confirm.json()["detail"]["code"] == "QUOTE_ALREADY_CONSUMED"
+
+            stored = await pool.fetchrow("""
+                SELECT quote_id, consumed_at FROM pm_points.score_quotes
+                WHERE user_id = 'github:1' AND target_key = 'node:task:consumed-same'
+            """)
+            assert stored["quote_id"] == q1["quote_id"]
+            assert stored["consumed_at"] is not None
+            assert await pool.fetchval("""
+                SELECT count(*) FROM pm_points.score_quote_history
+                WHERE user_id = 'github:1' AND target_key = 'node:task:consumed-same'
+            """) == 0
+
+            # 5. Decomposition consumed quote (decomp:...) is also evicted on settlement.
+            decomp_q = (await post(worker1, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "decomp:task:consumed-decomp"}],
+            }))["quotes"][0]
+            decomp_claim = {
+                "idempotency_key": "host:decomp:consumed-decomp",
+                "user_id": "github:1", "member_login": "alice",
+                "target_key": "node:task:consumed-decomp", "claim_type": "DECOMP_ACCEPTED",
+                "evidence": {
+                    "task_id": "task", "node_id": "consumed-decomp",
+                    "verifier_verdict": "ACCEPTED",
+                    "sibling_statements": ["left", "right"], "verified_leaf": False,
+                },
+            }
+            decomp_award = await post(worker1, "/v1/claims", decomp_claim)
+            assert decomp_award["granted"] is True
+            assert decomp_award["matched_quote_id"] == decomp_q["quote_id"]
+            assert app1.state.quote_cache.get("github:1", "decomp:task:consumed-decomp") is None
+            decomp_after = await post(worker1, "/v1/quotes", {
+                "user_id": "github:1", "member_login": "alice",
+                "targets": [{"target_key": "decomp:task:consumed-decomp"}],
+            })
+            assert decomp_after["quotes"] == []
+
+
+async def test_mixed_batch_policy_epoch_reports_latest_effective_quote_epoch(api):
+    client, pool = api
+    epoch1 = (await client.get("/v1/health")).raise_for_status().json()["policy_epoch"]
+    first = await quote(client, "mix-epoch-old", lease_confirmed=True)
+
+    await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+    epoch2 = (await client.get("/v1/health")).raise_for_status().json()["policy_epoch"]
+    assert epoch2 != epoch1
+
+    mixed = await post(client, "/v1/quotes", {
+        "user_id": "github:1", "member_login": "alice",
+        "targets": [
+            {"target_key": "node:task:mix-epoch-old", "lease_confirmed": False},
+            {"target_key": "node:task:mix-epoch-new", "lease_confirmed": False},
+        ],
+    })
+    assert mixed["policy_epoch"] == epoch2
+    assert [q["target_key"] for q in mixed["quotes"]] == [
+        "node:task:mix-epoch-old", "node:task:mix-epoch-new",
+    ]
+    assert all(
+        set(q) == {
+            "target_key", "quote_id", "quoted_score", "reward_tier", "reward_badge",
+            "locked_at", "expires_at", "cache_hit",
+        }
+        for q in mixed["quotes"]
+    )
+    stored_epochs = dict(await pool.fetch("""
+        SELECT target_key, policy_epoch FROM pm_points.score_quotes
+        WHERE user_id = 'github:1' AND target_key = ANY($1::text[])
+    """, ["node:task:mix-epoch-old", "node:task:mix-epoch-new"]))
+    assert stored_epochs == {
+        "node:task:mix-epoch-old": epoch1,
+        "node:task:mix-epoch-new": epoch2,
+    }
+    assert first["quote_id"] == mixed["quotes"][0]["quote_id"]

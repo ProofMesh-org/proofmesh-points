@@ -40,10 +40,14 @@ def test_public_policy_hides_pricing_parameters():
     policy = asyncio.run(quotes.public_incentives())
     assert set(policy) == {"headline", "lock_window_hours", "highlights"}
     assert policy["lock_window_hours"] == 3
+    assert "查分即锁定" not in policy["headline"]
     assert {item["badge"] for item in policy["highlights"]} == {
         "STALLED_BOUNTY", "PRICE_LOCK_3H", "DECOMP_SHARE", "VERIFIER_UPTIME", "QUOTA_UNLOCK",
     }
     assert all(set(item) == {"badge", "title", "summary"} for item in policy["highlights"])
+    price_lock = next(item for item in policy["highlights"] if item["badge"] == "PRICE_LOCK_3H")
+    assert "查询或认领可锁定" not in price_lock["summary"]
+    assert "确认认领" in price_lock["summary"]
 
 
 def make_client(pool, *, authenticated: bool = True):

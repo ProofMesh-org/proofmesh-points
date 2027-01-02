@@ -1,5 +1,6 @@
 """Quote SQL, member locks and outstanding exposure."""
 
+from datetime import datetime
 from decimal import Decimal
 
 import asyncpg
@@ -69,7 +70,7 @@ UPSERT = f"""
                legacy_baseline, experiment_delta, reward_tier, locked_at, expires_at,
                leased_at, consumed_at, pricing_inputs, pricing_theta
         FROM pm_points.score_quotes, lock_time
-        WHERE user_id = $1 AND target_key = ANY($2::text[]) AND expires_at <= now
+        WHERE user_id = $1 AND target_key = ANY($2::text[]) AND expires_at <= now AND consumed_at IS NULL
         ON CONFLICT (quote_id) DO NOTHING
     )
     {INSERT_QUOTES}
@@ -80,7 +81,7 @@ UPSERT = f"""
         pricing_inputs = EXCLUDED.pricing_inputs, pricing_theta = EXCLUDED.pricing_theta,
         reward_tier = EXCLUDED.reward_tier, locked_at = EXCLUDED.locked_at,
         expires_at = EXCLUDED.expires_at, leased_at = EXCLUDED.leased_at, consumed_at = NULL
-    WHERE quotes.expires_at <= EXCLUDED.locked_at
+    WHERE quotes.expires_at <= EXCLUDED.locked_at AND quotes.consumed_at IS NULL
     RETURNING {ROW_FIELDS}
 """
 PROMOTE_QUOTES = f"""
@@ -124,9 +125,16 @@ async def lock_quote_user(conn: asyncpg.Connection, user_id: str) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(782367, hashtext($1))", user_id)
 
 
-async def outstanding_experiment_delta(conn: asyncpg.Connection) -> Decimal:
+async def outstanding_experiment_delta(
+    conn: asyncpg.Connection,
+    *,
+    exclude_quote_id: str | None = None,
+    observed_at: datetime | None = None,
+) -> Decimal:
     return await conn.fetchval("""
         SELECT COALESCE(sum(experiment_delta), 0) FROM pm_points.score_quotes
         WHERE leased_at IS NOT NULL AND consumed_at IS NULL
-          AND experiment_delta > 0 AND expires_at > statement_timestamp()
-    """)
+          AND experiment_delta > 0
+          AND expires_at > coalesce($2::timestamptz, statement_timestamp())
+          AND ($1::text IS NULL OR quote_id <> $1)
+    """, exclude_quote_id, observed_at)

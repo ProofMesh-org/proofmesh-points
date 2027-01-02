@@ -36,6 +36,9 @@ class QuoteCache:
     # confirmed leases (`leased_at IS NOT NULL`).
     UNLEASED_L1_TTL_SECONDS = 15.0
 
+    def evict(self, user_id: str, key: str) -> None:
+        self._entries.pop((user_id, key), None)
+
     def put(self, user_id: str, row: dict, started_at: float) -> None:
         from ..quotes import monotonic
 

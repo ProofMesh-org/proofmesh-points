@@ -2,7 +2,10 @@
 
 import json
 from datetime import datetime, timezone
+from decimal import Decimal
 from uuid import uuid4
+
+import asyncpg
 
 from ..config import DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS
 from ..events import emit
@@ -18,6 +21,8 @@ from .storage import balance, database_now, lock_name
 async def adjudicate(
     conn, claim: Claim,
     max_retryable_future_skew_secs: float = DEFAULT_MAX_RETRYABLE_FUTURE_SKEW_SECS,
+    *,
+    consumed_quotes: list[tuple[str, str]] | None = None,
 ):
     compute = claim.claim_type == "VERIFIER_UPTIME_30M"
     pool_id = "compute_pool" if compute else "solve_pool"
@@ -152,25 +157,33 @@ async def adjudicate(
     delta = pricing.experiment_delta.quantize(CENT)
     circuit_open = False
     experiment_shortfall = False
+    experiment_shortfall_deficit: Decimal | None = None
     leased_quote = quote is not None and quote["leased_at"] is not None
     try:
         async with conn.transaction():
             if delta > 0:
                 try:
                     async with conn.transaction():
-                        # Only an active, unexpired leased row in score_quotes is already
-                        # counted inside outstanding_experiment_delta(); expired/historical
-                        # locks and unleased/unquoted claims must respect active reservations.
-                        currently_reserved = (
-                            leased_quote
-                            and not historical
-                            and quote["expires_at"] > await database_now(conn)
+                        # Always acquire experiment_pool FOR UPDATE before checking
+                        # expiry or active reservations (lock order: user ->
+                        # experiment_pool -> solve_pool). Only an unexpired leased
+                        # row in score_quotes is already reserved for this claim.
+                        experiment = await read_pool(conn, "experiment_pool", for_update=True)
+                        locked_now = await database_now(conn)
+                        exclude_quote_id = (
+                            quote["quote_id"]
+                            if (leased_quote and not historical and quote["expires_at"] > locked_now)
+                            else None
                         )
-                        if not currently_reserved:
-                            experiment = await read_pool(conn, "experiment_pool", for_update=True)
-                            outstanding = await outstanding_experiment_delta(conn)
-                            if experiment.available_balance - outstanding < delta:
-                                raise InsufficientFunds("Experiment budget reserved for existing quotes")
+                        other_reservations = await outstanding_experiment_delta(
+                            conn,
+                            exclude_quote_id=exclude_quote_id,
+                            observed_at=locked_now,
+                        )
+                        free_experiment = experiment.available_balance - other_reservations
+                        if free_experiment < delta:
+                            experiment_shortfall_deficit = delta - max(ZERO, free_experiment)
+                            raise InsufficientFunds("Experiment budget reserved for existing quotes")
                         await debit_pool(conn, "experiment_pool", delta,
                                          ref_claim_id=ledger_id, policy_id=pricing.policy)
                 except InsufficientFunds:
@@ -199,6 +212,8 @@ async def adjudicate(
                     f"UPDATE pm_points.{table} SET consumed_at=clock_timestamp() WHERE quote_id=$1",
                     quote["quote_id"],
                 )
+                if consumed_quotes is not None:
+                    consumed_quotes.append((claim.user_id, quote["target_key"]))
             if target is None:
                 target = {"target_key": canonical, "claim_type": claim.claim_type,
                           "env_fault_count": 0, "healthy_core_hours": 0.5}
@@ -219,6 +234,7 @@ async def adjudicate(
             compute=compute,
             leased_quote=leased_quote,
             experiment_shortfall=experiment_shortfall,
+            experiment_shortfall_deficit=experiment_shortfall_deficit,
         )
 
     response.update(
@@ -241,6 +257,7 @@ async def _raise_pool_shortfall(
     compute: bool,
     leased_quote: bool,
     experiment_shortfall: bool,
+    experiment_shortfall_deficit: Decimal | None = None,
 ) -> None:
     if compute:
         pool = await read_pool(conn, "compute_pool")
@@ -254,7 +271,11 @@ async def _raise_pool_shortfall(
         emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
              decision_code="EXPERIMENT_POOL_BUDGET")
         pool = await read_pool(conn, "experiment_pool")
-        deficit = max(ZERO, delta - pool.available_balance)
+        if experiment_shortfall_deficit is not None:
+            deficit = max(ZERO, experiment_shortfall_deficit)
+        else:
+            other_reservations = await outstanding_experiment_delta(conn)
+            deficit = max(ZERO, delta - max(ZERO, pool.available_balance - other_reservations))
         raise PoolShortfall(
             "experiment_pool", "Locked award awaits pool replenishment",
             scope="pool_exhausted",
