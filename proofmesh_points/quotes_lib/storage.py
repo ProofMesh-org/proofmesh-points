@@ -92,15 +92,17 @@ PROMOTE_QUOTES = f"""
         legacy_baseline = proposed.new_legacy_baseline::numeric,
         experiment_delta = proposed.new_experiment_delta::numeric,
         policy_id = proposed.new_policy_id,
+        policy_epoch = proposed.new_policy_epoch,
         reward_tier = proposed.new_reward_tier,
+        pricing_inputs = proposed.new_pricing_inputs::jsonb,
         pricing_theta = proposed.new_pricing_theta
     FROM promote_time
     CROSS JOIN unnest(
         $2::text[], $3::text[], $4::text[], $5::text[],
-        $6::text[], $7::text[], $8::float8[]
+        $6::text[], $7::text[], $8::text[], $9::text[], $10::float8[]
     ) AS proposed(
         new_quote_id, new_quoted_score, new_legacy_baseline, new_experiment_delta,
-        new_policy_id, new_reward_tier, new_pricing_theta
+        new_policy_id, new_policy_epoch, new_reward_tier, new_pricing_inputs, new_pricing_theta
     )
     WHERE quotes.user_id = $1
       AND quotes.quote_id = proposed.new_quote_id

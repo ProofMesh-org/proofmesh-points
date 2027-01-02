@@ -328,7 +328,7 @@ async def test_locked_shortfalls_emit_safe_retryable_events(api, capsys, pool_id
 
 async def test_broken_telemetry_sinks_preserve_shortfall_and_committed_award(api, monkeypatch, capsys):
     client, pool = api
-    locked = await quote(client, "sink-failure")
+    locked = await quote(client, "sink-failure", lease_confirmed=True)
     body = proof("sink-failure")
     await pool.execute("""
         UPDATE pm_points.pools SET refill_per_hour=0, available_balance=-overdraft_limit
@@ -780,3 +780,136 @@ async def test_unleased_browse_quote_falls_back_gracefully_on_experiment_shortfa
     assert await pool.fetchval(
         "SELECT available_balance FROM pm_points.pools WHERE pool_id='experiment_pool'",
     ) == Decimal("1000")
+
+
+async def test_single_large_browse_batch_and_mixed_batch_do_not_consume_experiment_headroom(api, capsys):
+    client, pool = api
+    await post(client, "/admin/v1/policy", {
+        "active_mode": "legacy_v1",
+        "cohorts": [{"members": ["alice", "bob"], "policy": "boost_dynamic_v1"}],
+        "pool_adjustments": [{"pool_id": "experiment_pool", "refill_per_hour": 0}],
+    })
+    assert flush()
+    capsys.readouterr()
+
+    # Single 60-target browse batch (60 * 45.32 = 2719.20 > 1000 pool) must NOT
+    # decrement in-memory headroom or emit spurious circuit_breaker events.
+    browse_targets = [
+        {
+            "target_key": f"node:browse:{idx:03d}",
+            "difficulty": "hard",
+            "stalled_hours": 72,
+            "blocked_descendants": 5,
+            "lease_confirmed": False,
+        }
+        for idx in range(60)
+    ]
+    browse_resp = await post(client, "/v1/quotes", {
+        "user_id": "github:alice", "member_login": "alice", "targets": browse_targets,
+    })
+    assert len(browse_resp["quotes"]) == 60
+    assert all(q["quoted_score"] == 59.32 for q in browse_resp["quotes"])
+    assert flush()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert not [e for e in events if e.get("event") == "points.experiment.circuit_breaker"]
+
+    # Mixed batch where 30 unleased browse targets sort lexicographically BEFORE
+    # 1 leased target must NOT starve the leased target of experiment_pool headroom.
+    mixed_targets = [
+        {
+            "target_key": f"node:mix:aaa_{idx:02d}",
+            "difficulty": "hard",
+            "stalled_hours": 72,
+            "blocked_descendants": 5,
+            "lease_confirmed": False,
+        }
+        for idx in range(30)
+    ] + [
+        {
+            "target_key": "node:mix:zzz_leased",
+            "difficulty": "hard",
+            "stalled_hours": 72,
+            "blocked_descendants": 5,
+            "lease_confirmed": True,
+        },
+    ]
+    mixed_resp = await post(client, "/v1/quotes", {
+        "user_id": "github:bob", "member_login": "bob", "targets": mixed_targets,
+    })
+    by_key = {q["target_key"]: q for q in mixed_resp["quotes"]}
+    assert by_key["node:mix:zzz_leased"]["quoted_score"] == 59.32
+    assert await pool.fetchval(
+        "SELECT leased_at IS NOT NULL FROM pm_points.score_quotes WHERE user_id='github:bob' AND target_key='node:mix:zzz_leased'"
+    ) is True
+
+
+async def test_promotion_expiry_race_returns_503_and_updates_pricing_inputs(api, monkeypatch):
+    client, pool = api
+    # Sparse browse via GET /v1/quotes (default difficulty=normal, stalled_hours=0).
+    sparse = (await client.get("/v1/quotes", params={
+        "user_id": "github:1", "target_keys": "node:task:promo-inputs",
+    })).raise_for_status().json()["quotes"][0]
+    assert sparse["quoted_score"] > 0
+
+    # Promote via authoritative POST /v1/quotes with rich signals after a policy change -> updates pricing_inputs & policy_epoch.
+    old_epoch = (await client.get("/v1/health")).raise_for_status().json()["policy_epoch"]
+    await post(client, "/admin/v1/policy", {"active_mode": "legacy_v1"})
+    new_epoch = (await client.get("/v1/health")).raise_for_status().json()["policy_epoch"]
+    assert new_epoch != old_epoch
+    promoted = await quote(
+        client, "promo-inputs", difficulty="hard", stalled_hours=48,
+        blocked_descendants=3, lease_confirmed=True,
+    )
+    assert promoted["quote_id"] == sparse["quote_id"]
+    row = await pool.fetchrow(
+        "SELECT leased_at, policy_epoch, pricing_inputs FROM pm_points.score_quotes WHERE quote_id=$1",
+        promoted["quote_id"],
+    )
+    assert row["leased_at"] is not None
+    assert row["policy_epoch"] == new_epoch
+    stored_inputs = json.loads(row["pricing_inputs"])
+    assert stored_inputs["stalled_hours"] == 48
+    assert stored_inputs["blocked_descendants"] == 3
+
+    # Expiry race: browse quote expires right before PROMOTE_QUOTES executes -> MUST return 503, not stale 200!
+    raced = await quote(client, "promo-race", lease_confirmed=False)
+    from proofmesh_points import quotes as quotes_mod
+    real_price_batch = quotes_mod.price_batch
+
+    async def expire_during_promotion(conn, target_data, user_id, **kwargs):
+        result = await real_price_batch(conn, target_data, user_id, **kwargs)
+        await conn.execute(
+            "UPDATE pm_points.score_quotes SET locked_at = clock_timestamp() - interval '3 hours 1 second', expires_at = clock_timestamp() - interval '1 second' WHERE quote_id = $1",
+            raced["quote_id"],
+        )
+        return result
+
+    monkeypatch.setattr(quotes_mod, "price_batch", expire_during_promotion)
+    reply = await client.post("/v1/quotes", json={
+        "user_id": "github:1", "member_login": "alice",
+        "targets": [{"target_key": "node:task:promo-race", "lease_confirmed": True}],
+    })
+    assert reply.status_code == 503
+    assert "expired during promotion" in reply.json()["detail"].lower()
+
+
+async def test_unleased_browse_quote_cannot_spend_solve_pool_overdraft_reserve(api):
+    client, pool = api
+    browsed = await quote(client, "unleased-overdraft", lease_confirmed=False)
+    assert browsed["quoted_score"] > 0
+
+    # Drain solve_pool into overdraft (-100, strictly above -975 overdraft_limit).
+    await pool.execute(
+        "UPDATE pm_points.pools SET available_balance = -100, refill_per_hour = 0 WHERE pool_id = 'solve_pool'"
+    )
+
+    # Unleased browse quote MUST NOT consume the -975 overdraft reserve!
+    reply = await client.post("/v1/claims", json=proof("unleased-overdraft"))
+    assert reply.status_code == 429
+    assert reply.headers["retry-after"] == "300"
+    assert reply.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert reply.json()["detail"]["scope"] == "unquoted_only"
+    assert await pool.fetchval(
+        "SELECT available_balance FROM pm_points.pools WHERE pool_id = 'solve_pool'"
+    ) == Decimal("-100")
+    assert await pool.fetchval("SELECT count(*) FROM pm_points.claim_decisions") == 0

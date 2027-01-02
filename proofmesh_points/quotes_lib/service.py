@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import Counter
+from dataclasses import dataclass
 from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 from time import perf_counter
@@ -23,6 +24,157 @@ from .storage import (
     lock_quote_user,
     outstanding_experiment_delta,
 )
+
+
+@dataclass(slots=True)
+class PromotedQuote:
+    """Authoritative terms computed when promoting a browse quote to a lease lock."""
+
+    target_key: str
+    quote_id: str
+    quoted_score: Decimal
+    legacy_baseline: Decimal
+    experiment_delta: Decimal
+    policy_id: str
+    policy_epoch: str
+    pricing_inputs: str | None
+    pricing_theta: float
+
+
+def _downgrade_to_legacy(price: Pricing) -> Pricing:
+    return Pricing(
+        score=price.baseline_score,
+        baseline_score=price.baseline_score,
+        experiment_delta=Decimal(0),
+        policy="legacy_v1",
+        epoch=price.epoch,
+    )
+
+
+async def _cap_experiment_headroom(
+    conn: asyncpg.Connection,
+    prices: list[Pricing],
+    leased_flags: list[bool],
+    *,
+    read_pool,
+) -> int:
+    """Reserve experiment headroom for leased targets first; browse targets inspect without reserving."""
+    if not any(price.experiment_delta > 0 for price in prices):
+        return 0
+    lock_experiment = any(
+        leased and price.experiment_delta > 0
+        for leased, price in zip(leased_flags, prices, strict=True)
+    )
+    experiment = await read_pool(conn, "experiment_pool", for_update=lock_experiment)
+    headroom = experiment.available_balance - await outstanding_experiment_delta(conn)
+    fallbacks = 0
+    for index, (leased, price) in enumerate(zip(leased_flags, prices, strict=True)):
+        if not leased or price.experiment_delta <= 0:
+            continue
+        if price.experiment_delta <= headroom:
+            headroom -= price.experiment_delta
+        else:
+            fallbacks += 1
+            prices[index] = _downgrade_to_legacy(price)
+    for index, (leased, price) in enumerate(zip(leased_flags, prices, strict=True)):
+        if leased or price.experiment_delta <= 0:
+            continue
+        if price.experiment_delta > headroom:
+            fallbacks += 1
+            prices[index] = _downgrade_to_legacy(price)
+    return fallbacks
+
+
+async def _promote_leased_quotes(
+    conn: asyncpg.Connection,
+    query: QuoteRequest,
+    targets: dict,
+    rows: dict[str, dict],
+    promote_keys: list[str],
+    *,
+    config,
+    theta: Decimal,
+    price_batch,
+    read_pool,
+) -> int:
+    """Promote existing unleased browse rows to 3h lease locks with anti-call-option pricing."""
+    promote_data = [
+        targets[key].model_dump(exclude_none=True, exclude_defaults=True)
+        for key in promote_keys
+    ]
+    current_prices = await price_batch(
+        conn, promote_data, query.user_id,
+        member_login=query.member_login,
+        user_features=query.user_features,
+        theta=float(theta),
+        config=config,
+    )
+    signals = pricing_inputs(promote_data, query.user_features) or [None] * len(promote_keys)
+    promoted_prices: list[Pricing] = []
+    promoted: list[PromotedQuote] = []
+    for key, current, signal_json in zip(promote_keys, current_prices, signals, strict=True):
+        old = rows[key]
+        old_score = old["quoted_score"]
+        old_delta = old["experiment_delta"]
+        old_policy = old["policy_id"]
+        new_score = min(old_score, current.score)
+        new_baseline = current.baseline_score
+        new_delta = min(old_delta, max(Decimal(0), new_score - new_baseline))
+        new_policy = (
+            old_policy if new_delta > 0
+            else ("legacy_v1" if current.policy == "legacy_v1" else old_policy)
+        )
+        old_theta = old.get("pricing_theta")
+        new_theta = (
+            float(theta)
+            if old_theta is None or new_score < old_score
+            else min(float(old_theta), float(theta))
+        )
+        promoted_prices.append(Pricing(
+            score=new_score,
+            baseline_score=new_baseline,
+            experiment_delta=new_delta,
+            policy=new_policy,
+            epoch=config.epoch,
+        ))
+        promoted.append(PromotedQuote(
+            target_key=key,
+            quote_id=old["quote_id"],
+            quoted_score=new_score,
+            legacy_baseline=new_baseline,
+            experiment_delta=new_delta,
+            policy_id=new_policy,
+            policy_epoch=config.epoch,
+            pricing_inputs=signal_json,
+            pricing_theta=new_theta,
+        ))
+
+    fallbacks = await _cap_experiment_headroom(
+        conn, promoted_prices, [True] * len(promoted_prices), read_pool=read_pool,
+    )
+    for item, capped in zip(promoted, promoted_prices, strict=True):
+        item.quoted_score = capped.score
+        item.experiment_delta = capped.experiment_delta
+        item.policy_id = capped.policy
+
+    updated_rows = await conn.fetch(
+        PROMOTE_QUOTES,
+        query.user_id,
+        [item.quote_id for item in promoted],
+        [str(item.quoted_score) for item in promoted],
+        [str(item.legacy_baseline) for item in promoted],
+        [str(item.experiment_delta) for item in promoted],
+        [item.policy_id for item in promoted],
+        [item.policy_epoch for item in promoted],
+        [reward_tier(item.quoted_score, item.legacy_baseline) for item in promoted],
+        [item.pricing_inputs for item in promoted],
+        [item.pricing_theta for item in promoted],
+    )
+    if len(updated_rows) != len(promoted):
+        raise HTTPException(503, "Quote expired during promotion. Retry the request.")
+    for updated in updated_rows:
+        rows[updated["target_key"]] = dict(updated)
+    return fallbacks
 
 
 async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest) -> QuoteResponse:
@@ -96,24 +248,10 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                                 baseline_score=Decimal(0), experiment_delta=Decimal(0),
                                 policy="verifier_slice_v1", epoch=config.epoch,
                             )
-                if any(price.experiment_delta > 0 for price in prices):
-                    lock_experiment = any(
-                        key in lease_keys and price.experiment_delta > 0
-                        for key, price in zip(pending, prices, strict=True)
-                    )
-                    experiment = await read_pool(conn, "experiment_pool", for_update=lock_experiment)
-                    headroom = experiment.available_balance - await outstanding_experiment_delta(conn)
-                    for index, price in enumerate(prices):
-                        if price.experiment_delta <= 0:
-                            continue
-                        if price.experiment_delta <= headroom:
-                            headroom -= price.experiment_delta
-                        else:
-                            experiment_fallbacks += 1
-                            prices[index] = Pricing(
-                                score=price.baseline_score, baseline_score=price.baseline_score,
-                                experiment_delta=Decimal(0), policy="legacy_v1", epoch=price.epoch,
-                            )
+                leased_flags = [key in lease_keys for key in pending]
+                experiment_fallbacks += await _cap_experiment_headroom(
+                    conn, prices, leased_flags, read_pool=read_pool,
+                )
                 prefix = f"qt_{uuid4().hex}_"
                 quote_ids = [f"{prefix}{i}" for i in range(len(pending))]
                 tiers = ["STANDARD" if targets[key].target_type == "verifier_uptime_30m"
@@ -130,7 +268,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                         quote_ids, [str(price.score) for price in prices],
                         [str(price.baseline_score) for price in prices],
                         [str(price.experiment_delta) for price in prices],
-                        tiers, [key in lease_keys for key in pending], signals, float(theta),
+                        tiers, leased_flags, signals, float(theta),
                     )
                 if renew:
                     new_rows = await conn.fetch(UPSERT, *args)
@@ -188,65 +326,10 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                     config = await load_config(conn)
                 if theta is None:
                     theta = (await read_pool(conn, "solve_pool")).thermostat_coeff
-                promote_data = [
-                    targets[key].model_dump(exclude_none=True, exclude_defaults=True)
-                    for key in promote_keys
-                ]
-                current_prices = await price_batch(
-                    conn, promote_data, query.user_id,
-                    member_login=query.member_login,
-                    user_features=query.user_features,
-                    theta=float(theta),
-                    config=config,
+                experiment_fallbacks += await _promote_leased_quotes(
+                    conn, query, targets, rows, promote_keys,
+                    config=config, theta=theta, price_batch=price_batch, read_pool=read_pool,
                 )
-                promoted_terms = []
-                for key, current in zip(promote_keys, current_prices, strict=True):
-                    old = rows[key]
-                    old_score = old["quoted_score"]
-                    old_delta = old["experiment_delta"]
-                    old_policy = old["policy_id"]
-                    new_score = min(old_score, current.score)
-                    new_baseline = current.baseline_score
-                    new_delta = min(old_delta, max(Decimal(0), new_score - new_baseline))
-                    new_policy = (
-                        old_policy if new_delta > 0
-                        else ("legacy_v1" if current.policy == "legacy_v1" else old_policy)
-                    )
-                    old_theta = old.get("pricing_theta")
-                    new_theta = (
-                        float(theta)
-                        if old_theta is None or new_score < old_score
-                        else min(float(old_theta), float(theta))
-                    )
-                    promoted_terms.append([
-                        key, old["quote_id"], new_score, new_baseline, new_delta, new_policy, new_theta,
-                    ])
-                if any(term[4] > 0 for term in promoted_terms):
-                    experiment = await read_pool(conn, "experiment_pool", for_update=True)
-                    headroom = experiment.available_balance - await outstanding_experiment_delta(conn)
-                    for term in promoted_terms:
-                        if term[4] <= 0:
-                            continue
-                        if term[4] <= headroom:
-                            headroom -= term[4]
-                        else:
-                            experiment_fallbacks += 1
-                            term[2] = term[3]
-                            term[4] = Decimal(0)
-                            term[5] = "legacy_v1"
-                updated_rows = await conn.fetch(
-                    PROMOTE_QUOTES,
-                    query.user_id,
-                    [term[1] for term in promoted_terms],
-                    [str(term[2]) for term in promoted_terms],
-                    [str(term[3]) for term in promoted_terms],
-                    [str(term[4]) for term in promoted_terms],
-                    [term[5] for term in promoted_terms],
-                    [reward_tier(term[2], term[3]) for term in promoted_terms],
-                    [term[6] for term in promoted_terms],
-                )
-                for updated in updated_rows:
-                    rows[updated["target_key"]] = dict(updated)
         for key in missing:
             if "cached_public" not in rows[key]:
                 rows[key]["cached_public"] = public_quote(rows[key], cache_hit=layers[key] != "COMPUTE")
