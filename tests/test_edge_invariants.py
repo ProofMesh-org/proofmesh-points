@@ -101,8 +101,21 @@ async def test_partial_drain_last_pool_unit_and_capped_top_up(api):
     """)
     first = await post(client, CLAIMS, proof("first"))
     assert first["awarded_score"] == 6
-    denied = await post(client, CLAIMS, proof("short"))
-    assert denied["decision_code"] == "REJECTED_POOL_BUDGET"
+    denied = await client.post(CLAIMS, json=proof("short"))
+    assert denied.status_code == 429
+    assert denied.headers["retry-after"] == "300"
+    assert denied.json()["detail"] == {
+        "code": "RETRYABLE_POOL_SHORTFALL",
+        "retryable": True,
+        "pool_id": "solve_pool",
+        "scope": "pool_exhausted",
+        "retry_after_secs": 300,
+        "message": "Unquoted award awaits pool replenishment",
+    }
+    assert not await pool.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM pm_points.claim_decisions WHERE idempotency_key=$1)",
+        proof("short")["idempotency_key"],
+    )
 
     async def top_up(delta):
         return await client.post(POLICY, json={"pool_adjustments": [{"pool_id": "solve_pool", "delta": delta}]})
@@ -111,13 +124,19 @@ async def test_partial_drain_last_pool_unit_and_capped_top_up(api):
     assert (await top_up("0.000001")).status_code == 422
     (await top_up("0.0001")).raise_for_status()
     assert (await post(client, CLAIMS, proof("exact")))["awarded_score"] == 6
-    empty = await post(client, CLAIMS, proof("empty"))
-    assert empty["decision_code"] == "REJECTED_POOL_BUDGET"
+    empty = await client.post(CLAIMS, json=proof("empty"))
+    assert empty.status_code == 429
+    assert empty.headers["retry-after"] == "300"
+    assert empty.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert empty.json()["detail"]["scope"] == "pool_exhausted"
+    assert not await pool.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM pm_points.claim_decisions WHERE idempotency_key=$1)",
+        proof("empty")["idempotency_key"],
+    )
     receipt, = (await top_up("12.0001")).raise_for_status().json()["pool_adjustments"]
     assert receipt["delta"] == receipt["balance_after"] == 12
-    assert await post(client, CLAIMS, proof("empty")) == empty
-    retry = {**proof("empty"), "idempotency_key": "after-refill"}
-    assert (await post(client, CLAIMS, retry))["awarded_score"] == 6
+    # Same idempotency_key settles cleanly after refill without permanent burial.
+    assert (await post(client, CLAIMS, proof("empty")))["awarded_score"] == 6
     rows = await pool.fetch("SELECT delta, balance_after FROM pm_points.pool_ledger ORDER BY entry_id")
     assert list(map(tuple, rows)) == [
         (-6, Decimal("5.9999")), (Decimal("0.0001"), 6), (-6, 0), (12, 12), (-6, 6),
@@ -144,7 +163,12 @@ async def test_disabled_compute_slice_retries_and_leaves_rounding_remainder(api)
          "evidence": {"worker_id": name, "window_start": start, "workers": workers}}
         for name in "abc"
     ]
-    assert (await client.post(CLAIMS, json=claims[0])).status_code == 503
+    disabled = await client.post(CLAIMS, json=claims[0])
+    assert disabled.status_code == 429
+    assert disabled.headers["retry-after"] == "300"
+    assert disabled.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert disabled.json()["detail"]["pool_id"] == "compute_pool"
+    assert disabled.json()["detail"]["scope"] == "pool_exhausted"
     assert not await pool.fetchval("SELECT 1 FROM pm_points.compute_windows")
     assert not await pool.fetchval("SELECT 1 FROM pm_points.claim_decisions")
     await post(client, POLICY, {"pool_adjustments": [{"pool_id": "compute_pool", "refill_per_hour": 2}]})

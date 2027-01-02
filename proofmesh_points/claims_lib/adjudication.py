@@ -10,7 +10,7 @@ from ..experiments import Pricing, load_config, price_batch, record_evaluations
 from ..pools import InsufficientFunds, debit_pool, read_pool, record_credit
 from ..quotes import lock_quote_user, outstanding_experiment_delta, proof_key
 from ..strategies import has_verified_leaf
-from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew
+from .models import CENT, ZERO, Claim, PoolShortfall, RetryableClockSkew, retry_after_seconds
 from .receipts import proof_target, read_compute
 from .storage import balance, database_now, lock_name
 
@@ -132,6 +132,8 @@ async def adjudicate(
         else:
             pool = await read_pool(conn, pool_id)
             theta = float(pool.thermostat_coeff)
+            if settled_at is not None and (now - settled_at).total_seconds() > 120:
+                theta = min(theta, 1.0)
             pricing, = await price_batch(conn, [target], claim.user_id,
                                          member_login=claim.member_login,
                                          theta=theta, config=config)
@@ -147,12 +149,14 @@ async def adjudicate(
     awarded = pricing.score.quantize(CENT)
     delta = pricing.experiment_delta.quantize(CENT)
     circuit_open = False
+    experiment_shortfall = False
+    leased_quote = quote is not None and quote["leased_at"] is not None
     try:
         async with conn.transaction():
             if delta > 0:
                 try:
                     async with conn.transaction():
-                        if quote is None:
+                        if not leased_quote:
                             experiment = await read_pool(conn, "experiment_pool", for_update=True)
                             outstanding = await outstanding_experiment_delta(conn)
                             if experiment.available_balance - outstanding < delta:
@@ -161,7 +165,8 @@ async def adjudicate(
                                          ref_claim_id=ledger_id, policy_id=pricing.policy)
                 except InsufficientFunds:
                     circuit_open = True
-                    if quote is not None:
+                    if leased_quote:
+                        experiment_shortfall = True
                         raise
                     awarded = pricing.baseline_score.quantize(CENT)
                     delta = ZERO
@@ -194,19 +199,47 @@ async def adjudicate(
                 )
     except InsufficientFunds:
         if compute:
-            raise PoolShortfall("compute_pool", "Compute share awaits pool replenishment")
+            pool = await read_pool(conn, "compute_pool")
+            deficit = max(ZERO, awarded - pool.spendable_balance)
+            raise PoolShortfall(
+                "compute_pool", "Compute share awaits pool replenishment",
+                scope="pool_exhausted",
+                retry_after_secs=retry_after_seconds(deficit, pool.refill_per_hour),
+            )
         if quote:
-            if circuit_open:
+            if experiment_shortfall:
                 emit("points.experiment.circuit_breaker", pool_id="experiment_pool",
                      decision_code="EXPERIMENT_POOL_BUDGET")
-            raise PoolShortfall("experiment_pool" if circuit_open else pool_id,
-                                "Locked award awaits pool replenishment")
-        response["decision_code"] = "REJECTED_POOL_BUDGET"
-        return response, pool_id, circuit_open
+                pool = await read_pool(conn, "experiment_pool")
+                deficit = max(ZERO, delta - pool.available_balance)
+                raise PoolShortfall(
+                    "experiment_pool", "Locked award awaits pool replenishment",
+                    scope="pool_exhausted",
+                    retry_after_secs=retry_after_seconds(deficit, pool.refill_per_hour),
+                )
+            pool = await read_pool(conn, pool_id)
+            deficit = max(ZERO, (awarded - delta) - (pool.available_balance + pool.overdraft_limit))
+            raise PoolShortfall(
+                pool_id, "Locked award awaits pool replenishment",
+                scope="pool_exhausted",
+                retry_after_secs=retry_after_seconds(deficit, pool.refill_per_hour),
+            )
+        pool = await read_pool(conn, pool_id)
+        deficit = max(ZERO, (awarded - delta) - pool.available_balance)
+        scope = (
+            "unquoted_only"
+            if pool.overdraft_limit > ZERO and pool.available_balance > -pool.overdraft_limit
+            else "pool_exhausted"
+        )
+        raise PoolShortfall(
+            pool_id, "Unquoted award awaits pool replenishment",
+            scope=scope,
+            retry_after_secs=retry_after_seconds(deficit, pool.refill_per_hour),
+        )
 
     response.update(
         granted=True,
-        decision_code=("GRANTED_LEGACY_FALLBACK" if circuit_open and quote is None else
+        decision_code=("GRANTED_LEGACY_FALLBACK" if circuit_open else
                        "GRANTED_LOCKED_QUOTE" if quote else "GRANTED_REALTIME"),
         awarded_score=float(awarded), user_total_score_after=float(member["total_score"]),
         matched_quote_id=quote["quote_id"] if quote else None, ledger_event_id=ledger_id,

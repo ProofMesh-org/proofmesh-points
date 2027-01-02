@@ -7,9 +7,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI
 
 from proofmesh_points import db, quotes
+from proofmesh_points.app import create_app
 
 
 def test_l1_cache_uses_database_remaining_time_and_lru(monkeypatch):
@@ -46,12 +46,35 @@ def test_public_policy_hides_pricing_parameters():
     assert all(set(item) == {"badge", "title", "summary"} for item in policy["highlights"])
 
 
-def make_client(pool):
-    app = FastAPI()
+def make_client(pool, *, authenticated: bool = True):
+    token = "test-quotes-token"
+    app = create_app(service_token=token)
     app.state.pool = pool
     app.state.quote_cache = quotes.QuoteCache()
-    app.include_router(quotes.router)
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://points")
+    app.state.service_token = token
+    headers = {"Authorization": f"Bearer {token}"} if authenticated else {}
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://points", headers=headers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_quotes_require_service_token_while_public_policy_stays_open():
+    async with make_client(None, authenticated=False) as client:
+        public = await client.get("/v1/incentive-policy-public")
+        assert public.status_code == 200
+        assert public.json()["lock_window_hours"] == 3
+
+        body = {"user_id": "alice", "targets": [{"target_key": "node:t:n"}]}
+        params = {"user_id": "alice", "target_keys": "node:t:n"}
+        assert (await client.post("/v1/quotes", json=body)).status_code == 401
+        assert (await client.post(
+            "/v1/quotes", json=body, headers={"Authorization": "Bearer wrong"},
+        )).status_code == 401
+        assert (await client.get("/v1/quotes", params=params)).status_code == 401
+        assert (await client.get(
+            "/v1/quotes", params=params, headers={"X-Points-Token": "wrong"},
+        )).status_code == 401
 
 
 @pytest.mark.asyncio

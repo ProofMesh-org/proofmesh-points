@@ -85,13 +85,20 @@ async def test_policy_and_lineage_survive_restart():
         for url in ("pools", "experiments", "pools/solve_pool/ledger"):
             assert (await client.get("/admin/v1/" + url)).status_code == 401
         assert (await client.post("/v1/claims", json={})).status_code == 401
+        assert (await client.post("/v1/quotes", json=query)).status_code == 401
+        assert (await client.get(
+            "/v1/quotes", params={"user_id": member, "target_keys": target},
+        )).status_code == 401
+        assert (await client.post("/v1/quotes", headers={"Authorization": "Bearer nope"},
+                                  json=query)).status_code == 401
+        assert (await client.get("/v1/incentive-policy-public")).status_code == 200
         assert (await client.post("/admin/v1/policy", headers={"Authorization": "Bearer nope"},
                                   json={"active_mode": "legacy_v1"})).status_code == 401
         before = (await client.get("/admin/v1/experiments", headers=auth)).raise_for_status().json()
         try:
             patch = {"active_mode": "legacy_v1", "shadow_policies": ["boost_dynamic_v1"]}
             (await client.post("/admin/v1/policy", headers=auth, json=patch)).raise_for_status()
-            original = (await client.post("/v1/quotes", json=query)).raise_for_status().json()
+            original = (await client.post("/v1/quotes", headers=auth, json=query)).raise_for_status().json()
             assert [q["quoted_score"] for q in original["quotes"]] == [14, 6]
             async with app.state.pool.acquire() as conn:
                 rows = await conn.fetch("""
@@ -128,7 +135,7 @@ async def test_policy_and_lineage_survive_restart():
     async with restarted.router.lifespan_context(restarted), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=restarted), base_url="http://points",
     ) as client:
-        reply = (await client.post("/v1/quotes", json=query)).raise_for_status().json()
+        reply = (await client.post("/v1/quotes", headers=auth, json=query)).raise_for_status().json()
         assert reply["quotes"][0] == {**original["quotes"][0], "cache_hit": True}
         quota = (await client.get(f"/v1/members/{member}/quota-snapshot")).raise_for_status().json()
         assert quota["total_score"] == 1.35 and quota["extra_leases"] == 0

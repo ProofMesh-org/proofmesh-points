@@ -39,8 +39,17 @@ class QuoteCache:
         if deadline <= monotonic():
             return
         existing = self._entries.get(key)
-        if existing and existing[1]["locked_at"] > row["locked_at"]:
-            return
+        if existing:
+            prev = existing[1]
+            same_quote = (
+                prev.get("quote_id") is not None
+                and prev.get("quote_id") == row.get("quote_id")
+            )
+            if same_quote:
+                if prev.get("leased_at") is not None and row.get("leased_at") is None:
+                    return
+            elif prev["locked_at"] > row["locked_at"]:
+                return
         self._entries[key] = (deadline, row)
         self._entries.move_to_end(key)
         if len(self._entries) > self.max_entries:

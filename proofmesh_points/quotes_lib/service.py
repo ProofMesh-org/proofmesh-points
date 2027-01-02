@@ -17,6 +17,7 @@ from .pricing import pricing_inputs, reward_tier
 from .storage import (
     INSERT_NEW,
     INSERT_SHARED,
+    PROMOTE_QUOTES,
     READ_QUOTES,
     UPSERT,
     lock_quote_user,
@@ -63,6 +64,8 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                 key = row["target_key"]
                 rows[key], layers[key] = dict(row), "PG"
             pending = [key for key in missing if key not in rows]
+            config = None
+            theta = None
             if pending:
                 config = await load_config(conn)
                 theta = (await read_pool(conn, "solve_pool")).thermostat_coeff
@@ -94,7 +97,11 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                                 policy="verifier_slice_v1", epoch=config.epoch,
                             )
                 if any(price.experiment_delta > 0 for price in prices):
-                    experiment = await read_pool(conn, "experiment_pool", for_update=True)
+                    lock_experiment = any(
+                        key in lease_keys and price.experiment_delta > 0
+                        for key, price in zip(pending, prices, strict=True)
+                    )
+                    experiment = await read_pool(conn, "experiment_pool", for_update=lock_experiment)
                     headroom = experiment.available_balance - await outstanding_experiment_delta(conn)
                     for index, price in enumerate(prices):
                         if price.experiment_delta <= 0:
@@ -147,6 +154,7 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                             row = dict(target_key=key, quote_id=quote_ids[i], policy_epoch=price.epoch,  # noqa: C408
                                        policy_id=price.policy, quoted_score=price.score,
                                        reward_tier=tiers[i], locked_at=locked, expires_at=expires,
+                                       leased_at=locked if key in lease_keys else None,
                                        remaining_seconds=LOCK_HOURS * 3600)
                             row["cached_public"] = public_quote(row, cache_hit=False)
                             issued[key] = row
@@ -170,13 +178,75 @@ async def load_quotes(pool: asyncpg.Pool, cache: QuoteCache, query: QuoteRequest
                         rows[key], layers[key] = dict(row), "PG"
                     if any(key not in rows for key in unresolved):
                         raise HTTPException(503, "Quote expired during renewal. Retry the request.")
-            if lease_keys:
-                await conn.execute("""
-                    UPDATE pm_points.score_quotes SET leased_at = clock_timestamp()
-                    WHERE user_id = $1 AND quote_id = ANY($2::text[])
-                      AND leased_at IS NULL AND consumed_at IS NULL
-                      AND expires_at > clock_timestamp()
-                """, query.user_id, [rows[key]["quote_id"] for key in lease_keys])
+            promote_keys = [
+                key for key in targets
+                if key in lease_keys and layers.get(key) == "PG"
+                and rows[key]["leased_at"] is None and rows[key]["consumed_at"] is None
+            ]
+            if promote_keys:
+                if config is None:
+                    config = await load_config(conn)
+                if theta is None:
+                    theta = (await read_pool(conn, "solve_pool")).thermostat_coeff
+                promote_data = [
+                    targets[key].model_dump(exclude_none=True, exclude_defaults=True)
+                    for key in promote_keys
+                ]
+                current_prices = await price_batch(
+                    conn, promote_data, query.user_id,
+                    member_login=query.member_login,
+                    user_features=query.user_features,
+                    theta=float(theta),
+                    config=config,
+                )
+                promoted_terms = []
+                for key, current in zip(promote_keys, current_prices, strict=True):
+                    old = rows[key]
+                    old_score = old["quoted_score"]
+                    old_delta = old["experiment_delta"]
+                    old_policy = old["policy_id"]
+                    new_score = min(old_score, current.score)
+                    new_baseline = current.baseline_score
+                    new_delta = min(old_delta, max(Decimal(0), new_score - new_baseline))
+                    new_policy = (
+                        old_policy if new_delta > 0
+                        else ("legacy_v1" if current.policy == "legacy_v1" else old_policy)
+                    )
+                    old_theta = old.get("pricing_theta")
+                    new_theta = (
+                        float(theta)
+                        if old_theta is None or new_score < old_score
+                        else min(float(old_theta), float(theta))
+                    )
+                    promoted_terms.append([
+                        key, old["quote_id"], new_score, new_baseline, new_delta, new_policy, new_theta,
+                    ])
+                if any(term[4] > 0 for term in promoted_terms):
+                    experiment = await read_pool(conn, "experiment_pool", for_update=True)
+                    headroom = experiment.available_balance - await outstanding_experiment_delta(conn)
+                    for term in promoted_terms:
+                        if term[4] <= 0:
+                            continue
+                        if term[4] <= headroom:
+                            headroom -= term[4]
+                        else:
+                            experiment_fallbacks += 1
+                            term[2] = term[3]
+                            term[4] = Decimal(0)
+                            term[5] = "legacy_v1"
+                updated_rows = await conn.fetch(
+                    PROMOTE_QUOTES,
+                    query.user_id,
+                    [term[1] for term in promoted_terms],
+                    [str(term[2]) for term in promoted_terms],
+                    [str(term[3]) for term in promoted_terms],
+                    [str(term[4]) for term in promoted_terms],
+                    [term[5] for term in promoted_terms],
+                    [reward_tier(term[2], term[3]) for term in promoted_terms],
+                    [term[6] for term in promoted_terms],
+                )
+                for updated in updated_rows:
+                    rows[updated["target_key"]] = dict(updated)
         for key in missing:
             if "cached_public" not in rows[key]:
                 rows[key]["cached_public"] = public_quote(rows[key], cache_hit=layers[key] != "COMPUTE")

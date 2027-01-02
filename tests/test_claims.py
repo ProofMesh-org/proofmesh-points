@@ -165,13 +165,13 @@ async def check_experiment_insolvency(client, pool, user, identity):
     quote_id = f"qt_experimental_{identity}"
     receipt_id = f"host:experimental:{identity}"
     async with pool.acquire() as conn:
-        # Bypass quote issuance to exercise an existing lock made insolvent by later spending.
+        # Bypass quote issuance to exercise an existing leased lock made insolvent by later spending.
         await conn.execute(
             """INSERT INTO pm_points.score_quotes
                (user_id,target_key,policy_epoch,quote_id,quoted_score,legacy_baseline,
-                experiment_delta,expires_at)
+                experiment_delta,expires_at,leased_at)
                SELECT $1,$2,'experiment-test',$3,max_capacity+11,10,max_capacity+1,
-                      clock_timestamp()+interval '3 hours'
+                      clock_timestamp()+interval '3 hours',clock_timestamp()
                FROM pm_points.pools WHERE pool_id='experiment_pool'""",
             user, canonical, quote_id,
         )
@@ -181,7 +181,16 @@ async def check_experiment_insolvency(client, pool, user, identity):
         "evidence": {"task_id": task, "node_id": node, "node_version": 1,
                      "verifier_verdict": "VERIFIED"},
     })
-    assert response.status_code == 503
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "300"
+    assert response.json()["detail"] == {
+        "code": "RETRYABLE_POOL_SHORTFALL",
+        "retryable": True,
+        "pool_id": "experiment_pool",
+        "scope": "pool_exhausted",
+        "retry_after_secs": 300,
+        "message": "Locked award awaits pool replenishment",
+    }
     async with pool.acquire() as conn:
         assert await conn.fetchval(
             "SELECT consumed_at IS NULL FROM pm_points.score_quotes WHERE quote_id=$1", quote_id)
@@ -254,7 +263,12 @@ async def test_interrupted_window_holds_unpaid_shares_and_retries_after_refill(s
         await adjust_pool(conn, "compute_pool", delta="-0.01")
     with pytest.raises(InsufficientFunds):
         await debit_pool(conn, "compute_pool", "0.01")
-    assert (await client.post("/v1/claims", json=competing)).status_code == 503
+    competing_reply = await client.post("/v1/claims", json=competing)
+    assert competing_reply.status_code == 429
+    assert competing_reply.headers["retry-after"] == "300"
+    assert competing_reply.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert competing_reply.json()["detail"]["pool_id"] == "compute_pool"
+    assert competing_reply.json()["detail"]["scope"] == "pool_exhausted"
     assert await balances() == (6.25, 6.25, 6.25)
     assert (await client.post("/v1/claims", json=second)).json()["awarded_score"] == 6.25
     assert await balances() == (0, 0, 0)
@@ -277,7 +291,12 @@ async def test_partial_funding_retries_full_slice_without_recording_a_decision(s
     next_start = start + timedelta(minutes=30)
     idle, active = machine("idle"), machine("active", 1)
     claim = window_claim(next_start, idle, [idle, active])
-    assert (await client.post("/v1/claims", json=claim)).status_code == 503
+    shortfall = await client.post("/v1/claims", json=claim)
+    assert shortfall.status_code == 429
+    assert shortfall.headers["retry-after"] == "300"
+    assert shortfall.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert shortfall.json()["detail"]["pool_id"] == "compute_pool"
+    assert shortfall.json()["detail"]["scope"] == "pool_exhausted"
     assert not await conn.fetchval("SELECT 1 FROM pm_points.compute_windows WHERE window_start=$1", next_start)
     assert not await conn.fetchval("SELECT 1 FROM pm_points.claim_decisions WHERE idempotency_key=$1",
                                    claim["idempotency_key"])
@@ -319,7 +338,12 @@ async def test_legacy_unfunded_share_is_retryable(settlement):
     await conn.execute("""
         UPDATE pm_points.pools SET available_balance=0, refill_per_hour=0 WHERE pool_id='compute_pool'
     """)
-    assert (await client.post("/v1/claims", json=claim)).status_code == 503
+    shortfall = await client.post("/v1/claims", json=claim)
+    assert shortfall.status_code == 429
+    assert shortfall.headers["retry-after"] == "300"
+    assert shortfall.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert shortfall.json()["detail"]["pool_id"] == "compute_pool"
+    assert shortfall.json()["detail"]["scope"] == "pool_exhausted"
     assert not await conn.fetchval("""
         SELECT EXISTS(SELECT 1 FROM pm_points.claim_decisions WHERE idempotency_key=$1)
     """, claim["idempotency_key"])
@@ -453,7 +477,12 @@ async def test_compute_shortfall_then_refund_preserves_other_reservations(settle
         UPDATE pm_points.pools SET available_balance=0,refill_per_hour=25,
             last_refilled_at=clock_timestamp()+interval '1 hour' WHERE pool_id='compute_pool'
     """)
-    assert (await client.post("/v1/claims", json=body)).status_code == 503
+    shortfall = await client.post("/v1/claims", json=body)
+    assert shortfall.status_code == 429
+    assert shortfall.headers["retry-after"] == "300"
+    assert shortfall.json()["detail"]["code"] == "RETRYABLE_POOL_SHORTFALL"
+    assert shortfall.json()["detail"]["pool_id"] == "compute_pool"
+    assert shortfall.json()["detail"]["scope"] == "pool_exhausted"
     assert flush()
     failure = json.loads(capsys.readouterr().out)
     assert failure["event"] == "points.claim.failed" and failure["pool_id"] == "compute_pool"
